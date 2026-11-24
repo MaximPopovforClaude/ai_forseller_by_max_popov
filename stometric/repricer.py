@@ -294,9 +294,6 @@ def calculate(c,shop,camp,items,ids,now):
 
 
 def run(ctx):
-    from importlib.util import find_spec
-    if find_spec('stometric._repricer_rules') is None:
-        return {'calculated': False, 'reason': 'rules_not_installed'}
     now=datetime.now(MSK)
     capture_anchors(ctx,now)
     refresh(ctx.c,ctx.acc['id'],now=now)

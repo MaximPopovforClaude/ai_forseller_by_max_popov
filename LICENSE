@@ -19,3 +19,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Scope of the platform license
+
+The two adapted third-party files stometric/repricer_engine.py and
+stometric/repricer_slots.py are excluded from the MIT grant above.
+The original repricer code is by Alexey Borisenko (Estetica-Arte/wb-repricer).
+The adapted rules are distributed in this repository with the rights holder's
+permission. See docs/REPRICER.md for the source revision.
