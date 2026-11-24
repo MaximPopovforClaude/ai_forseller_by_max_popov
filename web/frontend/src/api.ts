@@ -52,7 +52,7 @@ export type Workspace = { id: number; name: string; role: string; plan: string }
 export type Me = { user: { id: number; email: string; name: string | null; superadmin: boolean; google_email?: string | null }; default_shop: number | null; shops: (Shop & { workspace_id: number })[];
   workspaces: Workspace[]; tabs: Tab[]; oz_tabs: Tab[]; ym_tabs: Tab[]; hidden_tabs?: Record<string, string[]>; tabbar?: Record<string, string[]>; gsheet?: boolean; terms_need?: boolean; terms_version?: string; news_unread?: number };
 export type Member = { id: number; email: string; name: string | null; role: string; shop_ids: number[] | null; last_login_at: string | null; is_active: boolean; is_superadmin?: boolean };
-export type WorkspaceInfo = { id: number; name: string; created_at: string; role: string; role_title: string; roles: Record<string, string>; can_reset_passwords?: boolean;
+export type WorkspaceInfo = { id: number; name: string; created_at: string; role: string; role_title: string; roles: Record<string, string>; can_reset_passwords?: boolean; can_create_reset_link?: boolean;
   shops: { id: number; name: string; title: string | null; marketplace: string; is_active: boolean; created_at: string;
     token?: { exp: string | null; scopes: string[]; kind: string; seller_oid: number | null; roles?: string[]; read_only?: boolean } | null; token_at: string | null;
     ad_token?: { added_at: string; campaigns?: number; running?: number; client_id_tail?: string } | null;
@@ -65,7 +65,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   if (r.status === 401) throw new Error("401");
   if (!r.ok) {
     const t = await r.json().catch(() => ({ detail: r.statusText }));
-    throw new Error(t.detail || r.statusText);
+    throw Object.assign(new Error(t.detail || r.statusText), { status: r.status });
   }
   return r.json();
 }
@@ -128,9 +128,9 @@ export const api = {
   magicUse: (tok: string, password?: string) =>
     req(`/api/auth/magic/${tok}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) }),
   notify: () => req<{ connected: boolean; old_bot: boolean; assistant: boolean; daily: boolean; daily_time: string; alerts: boolean; ai: boolean; kinds: { key: string; title: string; on: boolean }[];
-    daily_mine: boolean; is_staff: boolean; shops: { id: number; title: string; mp: string; workspace: string | null; on: boolean }[]; send_from: string; send_to: string; bot: string | null; link: string | null }>("/api/me/notify"),
+    notes: Record<string,string>; stock_days: number; daily_mine: boolean; is_staff: boolean; shops: { id: number; title: string; mp: string; workspace: string | null; on: boolean }[]; send_from: string; send_to: string; bot: string | null; link: string | null }>("/api/me/notify"),
   setNotify: (v: { daily: boolean; daily_time: string; alerts: boolean; ai: boolean; kinds?: Record<string, boolean>; send_from?: string; send_to?: string;
-    daily_mine?: boolean; muted_shops?: number[] }) =>
+    notes?: Record<string,string>; stock_days?: number; daily_mine?: boolean; muted_shops?: number[] }) =>
     req("/api/me/notify", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(v) }),
   notifyTest: () => req<{ ok: boolean }>("/api/me/notify/test", { method: "POST" }),
   setDefaultShop: (shop_id: number | null) =>

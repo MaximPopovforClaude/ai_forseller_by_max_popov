@@ -6,6 +6,7 @@ import json
 import time
 from datetime import date
 from pathlib import Path
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -21,7 +22,7 @@ router = APIRouter()
 def _role(c, u, shop_id: int, need: str) -> dict:
     if not auth.can(auth.shop_role(c, u, shop_id), need):
         raise HTTPException(403, "Нет доступа к магазину" if need == "viewer" else "Нужна роль «редактор» или выше")
-    return c.execute("SELECT id, workspace_id FROM accounts WHERE id=%s", (shop_id,)).fetchone()
+    return c.execute("SELECT id, workspace_id, marketplace FROM accounts WHERE id=%s", (shop_id,)).fetchone()
 
 
 @router.get("/api/shops/{shop_id}/manager/board")
@@ -192,6 +193,8 @@ def set_draft(shop_id: int, nm_id: int, body: DraftIn, u=Depends(current_user), 
 
 class TokenIn(BaseModel):
     token: str
+    mcp_url: str | None = None
+    recheck_link: bool = False
     provider: str | None = None                                                                              
     model: str | None = None
 
@@ -230,12 +233,14 @@ def drafts_csv(shop_id: int, u=Depends(current_user), c=Depends(conn)):
 
                             
 @router.get("/api/shops/{shop_id}/competitors/{nm_id}")
-def comp_compare(shop_id: int, nm_id: int, period: int = 30, u=Depends(current_user), c=Depends(conn)):
+def comp_compare(shop_id: int, nm_id: int, period: int = 30, date_from: date | None=None, date_to: date | None=None, u=Depends(current_user), c=Depends(conn)):
     from . import market
     _role(c, u, shop_id, "viewer")
     if not c.execute("SELECT 1 FROM nomenclature WHERE account_id=%s AND nm_id=%s", (shop_id, nm_id)).fetchone():
         raise HTTPException(404, "Нет такого артикула в магазине")
-    return jsonable_encoder({**market.compare(c, shop_id, nm_id, period if period in (7, 14, 30, 60, 90) else 30),
+    if (date_from is None)!=(date_to is None) or (date_from and not 0 <= (date_to-date_from).days < 366):
+        raise HTTPException(400,"Выберите период от 1 до 366 дней")
+    return jsonable_encoder({**market.compare(c, shop_id, nm_id, period if period in (7, 14, 30, 60, 90) else 30,date_from,date_to),
                              "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
 
 
@@ -342,15 +347,86 @@ def _check_secret(kind: str, tok) -> str | None:
     return market.check_token(tok) if kind == "wildbox" else llm.check(tok)
 
 
+@router.get("/api/workspaces/{ws_id}/wildbox/catalog")
+def wildbox_catalog(ws_id: int, u=Depends(current_user), c=Depends(conn)):
+    from . import vault
+    from .wildbox_mcp import Client, WildboxError
+    if not _secret_can_edit(c, u, ws_id, "wildbox"):
+        raise HTTPException(403, "Каталог доступен администратору кабинета")
+    candidate = c.execute("""SELECT kind,enc FROM workspace_secrets WHERE workspace_id=%s
+                             AND kind IN ('wildbox_pending','wildbox_mcp')
+                             ORDER BY CASE kind WHEN 'wildbox_pending' THEN 1 ELSE 2 END LIMIT 1""", (ws_id,)).fetchone()
+    if not candidate:
+        raise HTTPException(409, "Сохранённая ссылка для диагностики изменилась. Обновите настройки")
+    token = vault.decrypt(bytes(candidate["enc"]))
+    if candidate["kind"] == "wildbox_pending":
+        token = json.loads(token)["link"]
+    try:
+        catalog = Client(token).catalog_file()
+    except WildboxError as exc:
+        raise HTTPException(502, str(exc)) from None
+    return Response(json.dumps(catalog, ensure_ascii=False, indent=2), media_type="application/json",
+                    headers={"Cache-Control": "private, no-store", "Content-Disposition": 'attachment; filename="wildbox-catalog.json"'})
+
+
+def _guide_access(c, u, ws_id):
+    if u.get("_mcp") or not _secret_can_edit(c, u, ws_id, "wildbox"):
+        raise HTTPException(403, "Справочник доступен администратору кабинета в настройках")
+
+
+@router.get("/api/workspaces/{ws_id}/wildbox/guide")
+def wildbox_guide_file(ws_id: int, download: bool = False, u=Depends(current_user), c=Depends(conn)):
+    from . import wildbox_guide as guide
+    _guide_access(c, u, ws_id)
+    snapshot = guide.saved(c, ws_id, guide.connection(c, ws_id)) or guide.refresh(c, ws_id)
+    disposition = "attachment" if download else "inline"
+    return Response(guide.document(snapshot), media_type="text/plain", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'{disposition}; filename="wildbox-methods.txt"'})
+
+
+@router.post("/api/workspaces/{ws_id}/wildbox/guide/refresh")
+def wildbox_guide_refresh(ws_id: int, u=Depends(current_user), c=Depends(conn)):
+    from . import wildbox_guide as guide
+    _guide_access(c, u, ws_id)
+    return guide.plan(guide.refresh(c, ws_id))
+
+
+class WildboxGuideCheck(BaseModel):
+    revision: UUID
+    method: str
+    attempt: UUID
+    args: dict | None = None
+
+
+@router.post("/api/workspaces/{ws_id}/wildbox/guide/check")
+def wildbox_guide_check(ws_id: int, body: WildboxGuideCheck, u=Depends(current_user), c=Depends(conn)):
+    from . import wildbox_guide as guide
+    _guide_access(c, u, ws_id)
+    return guide.check(c, ws_id, body.revision, body.method, body.attempt, body.args)
+
+
 @router.get("/api/workspaces/{ws_id}/secret/{kind}")
 def secret_get(ws_id: int, kind: str, u=Depends(current_user), c=Depends(conn)):
     if kind not in SECRET_KINDS or not auth.can(auth.workspace_role(c, u, ws_id), "viewer"):
         raise HTTPException(403, "Нет доступа к кабинету")
-    r = c.execute("""SELECT s.added_at, coalesce(x.name, x.email) who FROM workspace_secrets s LEFT JOIN users x ON x.id=s.added_by
+    r = c.execute("""SELECT s.added_at, coalesce(x.name, x.email) who,
+                            EXISTS (SELECT 1 FROM workspace_secrets link WHERE link.workspace_id=s.workspace_id
+                                    AND link.kind='wildbox_mcp') mcp_link_saved FROM workspace_secrets s LEFT JOIN users x ON x.id=s.added_by
                      WHERE s.workspace_id=%s AND s.kind=%s""", (ws_id, kind)).fetchone()
     plan = c.execute("SELECT plan FROM workspaces WHERE id=%s", (ws_id,)).fetchone()["plan"]
     out = {"connected": bool(r), "added_at": r and r["added_at"], "who": r and r["who"], "plan": plan,
            "can_edit": _secret_can_edit(c, u, ws_id, kind)}
+    if kind == "wildbox":
+        from . import market
+        out["api_key_saved"] = bool(r)
+        out["mcp_link_saved"] = bool(r and r.get("mcp_link_saved"))
+        out["connected"] = bool(r and (out["mcp_link_saved"] or market.ALLOW_LEGACY_KEY))
+        pending = c.execute("""SELECT info FROM workspace_secrets
+                               WHERE workspace_id=%s AND kind='wildbox_pending'""", (ws_id,)).fetchone()
+        out["link_pending"] = bool(pending)
+        if pending and out["can_edit"]:
+            out["catalog"] = pending["info"]
     if kind == "claude":
         from . import ai_routing, llm
                                                                                  
@@ -364,10 +440,11 @@ def secret_get(ws_id: int, kind: str, u=Depends(current_user), c=Depends(conn)):
 @router.put("/api/workspaces/{ws_id}/secret/{kind}")
 def secret_set(ws_id: int, kind: str, body: TokenIn, u=Depends(current_user), c=Depends(conn)):
     from . import vault
+    from .wildbox_mcp import CatalogMismatch, WildboxError, link_token
     if kind not in SECRET_KINDS or not _secret_can_edit(c, u, ws_id, kind):
         raise HTTPException(403, "Ключ меняет админ или владелец кабинета")
     tok = body.token.strip()
-    if not 20 <= len(tok) <= 4000 or any(ch.isspace() or ord(ch) < 32 or ord(ch) > 126 for ch in tok):
+    if (kind != "wildbox" or tok) and (not 20 <= len(tok) <= 4000 or not all(33 <= ord(ch) <= 126 for ch in tok)):
         raise HTTPException(400, "Похоже, это не ключ — скопируйте его целиком")
     blob, det = tok, {}
     if kind == "claude":
@@ -378,11 +455,68 @@ def secret_set(ws_id: int, kind: str, body: TokenIn, u=Depends(current_user), c=
         model = (body.model or "").strip()[:80] or None
         tok = llm.AiKey(tok, prov, model)
         blob, det = llm.to_secret(prov, tok, model), {"provider": prov, "model": model}
-    err = _check_secret(kind, tok)
+    mcp_token = None
+    rechecked = None
+    if kind == "wildbox":
+        if body.recheck_link:
+            if tok or body.mcp_url:
+                raise HTTPException(400, "Выберите проверку сохранённой ссылки или ввод новой")
+            pending = c.execute("""SELECT enc FROM workspace_secrets WHERE workspace_id=%s
+                                   AND kind='wildbox_pending'""", (ws_id,)).fetchone()
+            if not pending:
+                raise HTTPException(409, "Сохранённая ссылка уже изменилась. Обновите настройки")
+            rechecked = bytes(pending["enc"])
+            candidate = json.loads(vault.decrypt(rechecked))
+            mcp_token, blob = candidate["link"], candidate["api"]
+        else:
+            try:
+                mcp_token = link_token(body.mcp_url or "")
+            except WildboxError as e:
+                raise HTTPException(400, str(e)) from None
+        if not blob and not c.execute("""SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND kind='wildbox'""",
+                                     (ws_id,)).fetchone():
+            raise HTTPException(400, "Для первого подключения введите API-ключ Wildbox и ссылку MCP v2")
+    catalog = None
+    try:
+        err = _check_secret(kind, mcp_token if kind == "wildbox" else tok)
+    except CatalogMismatch as exc:
+        if kind != "wildbox":
+            raise
+        catalog, err = exc.diagnostic, None
     if err:
         raise HTTPException(400, err)
-    c.execute("""INSERT INTO workspace_secrets(workspace_id,kind,enc,added_by) VALUES (%s,%s,%s,%s) ON CONFLICT (workspace_id,kind)
-                 DO UPDATE SET enc=EXCLUDED.enc, added_by=EXCLUDED.added_by, added_at=now()""", (ws_id, kind, vault.encrypt(blob), u["id"]))
+    save_sql = """INSERT INTO workspace_secrets(workspace_id,kind,enc,added_by) VALUES (%s,%s,%s,%s)
+                  ON CONFLICT (workspace_id,kind) DO UPDATE SET enc=EXCLUDED.enc, added_by=EXCLUDED.added_by, added_at=now()"""
+    if kind == "wildbox":
+                                                                                                   
+        c.execute("SELECT id FROM workspaces WHERE id=%s FOR UPDATE", (ws_id,))
+        if rechecked is not None and not c.execute("""SELECT 1 FROM workspace_secrets WHERE workspace_id=%s
+               AND kind='wildbox_pending' AND enc=%s""", (ws_id, rechecked)).fetchone():
+            raise HTTPException(409, "Ссылка изменилась во время проверки. Обновите настройки")
+        if catalog is not None:
+            if not blob and not c.execute("SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND kind='wildbox'",
+                                          (ws_id,)).fetchone():
+                raise HTTPException(409, "Подключение изменилось. Введите API-ключ и ссылку MCP v2")
+            cipher = vault.encrypt(json.dumps({"api": blob, "link": mcp_token}))
+            c.execute("""INSERT INTO workspace_secrets(workspace_id,kind,enc,added_by,info)
+                         VALUES (%s,'wildbox_pending',%s,%s,%s)
+                         ON CONFLICT (workspace_id,kind) DO UPDATE SET enc=EXCLUDED.enc, added_by=EXCLUDED.added_by,
+                         added_at=now(), info=EXCLUDED.info""", (ws_id, cipher, u["id"], json.dumps(catalog)))
+            if catalog["market_reads"]:
+                c.execute(save_sql, (ws_id, "wildbox_assistant_mcp", vault.encrypt(mcp_token), u["id"]))
+            _audit(c, u, ws_id, "wildbox/pending", {})
+            c.commit()
+            return {"ok": True, "market_ready": False}
+    if blob:
+        c.execute(save_sql, (ws_id, kind, vault.encrypt(blob), u["id"]))
+    else:
+        kept = c.execute("""UPDATE workspace_secrets SET added_by=%s, added_at=now()
+                            WHERE workspace_id=%s AND kind='wildbox' RETURNING 1""", (u["id"], ws_id)).fetchone()
+        if not kept:
+            raise HTTPException(409, "Подключение изменилось. Введите API-ключ и ссылку MCP v2")
+    if mcp_token:
+        c.execute(save_sql, (ws_id, "wildbox_mcp", vault.encrypt(mcp_token), u["id"]))
+        c.execute("DELETE FROM workspace_secrets WHERE workspace_id=%s AND kind IN ('wildbox_pending','wildbox_assistant_mcp')", (ws_id,))
     _audit(c, u, ws_id, f"{kind}/set", det)
     c.commit()
     return {"ok": True}
@@ -392,6 +526,9 @@ def secret_set(ws_id: int, kind: str, body: TokenIn, u=Depends(current_user), c=
 def secret_del(ws_id: int, kind: str, u=Depends(current_user), c=Depends(conn)):
     if kind not in SECRET_KINDS or not _secret_can_edit(c, u, ws_id, kind):
         raise HTTPException(403, "Ключ меняет админ или владелец кабинета")
+    if kind == "wildbox":
+        c.execute("SELECT id FROM workspaces WHERE id=%s FOR UPDATE", (ws_id,))
+        c.execute("DELETE FROM workspace_secrets WHERE workspace_id=%s AND kind IN ('wildbox_mcp','wildbox_pending','wildbox_assistant_mcp')", (ws_id,))
     c.execute("DELETE FROM workspace_secrets WHERE workspace_id=%s AND kind=%s", (ws_id, kind))
     _audit(c, u, ws_id, f"{kind}/remove", {})
     c.commit()
@@ -455,21 +592,66 @@ def ai_report_build(shop_id: int, u=Depends(current_user), c=Depends(conn)):
 
                     
 @router.get("/api/shops/{shop_id}/plan")
-def plan_get(shop_id: int, u=Depends(current_user), c=Depends(conn)):
+def plan_get(shop_id: int, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     from . import market, planning
     _role(c, u, shop_id, "viewer")
-    return jsonable_encoder({**planning.table(c, shop_id), "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor"),
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
+    return jsonable_encoder({**planning.table(c, shop_id, plan_id), "versions": planning.versions(c, shop_id),
+                             "active_id": planning.active_id(c, shop_id), "selected_id": plan_id, "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor"),
                              "wildbox": bool(market.shop_token(c, shop_id))})
 
 
+class PlanDraftIn(BaseModel):
+    title: str
+    base_month: date
+
+
+@router.post("/api/shops/{shop_id}/plan/drafts")
+def plan_draft(shop_id: int, body: PlanDraftIn, u=Depends(current_user), c=Depends(conn)):
+    from . import planning
+    acc = _role(c, u, shop_id, "editor")
+    name = body.title.strip()
+    base = body.base_month.replace(day=1)
+    if not 1 <= len(name) <= 100 or base > planning.base_month():
+        raise HTTPException(400, "Введите название до 100 символов и выберите завершённый месяц")
+    active = planning.active_id(c, shop_id)
+    pid = c.execute("INSERT INTO plan_versions(account_id,title,base_month) VALUES (%s,%s,%s) RETURNING id",
+                    (shop_id,name,base)).fetchone()["id"]
+    c.execute(f"""INSERT INTO draft_plan_items(account_id,plan_id,nm_id,main_query,query_src,ads_share,method,note)
+                 SELECT account_id,%s,nm_id,main_query,query_src,ads_share,method,note
+                 FROM {planning.version_table('plan_items',active)} WHERE account_id=%s AND plan_id=%s""", (pid,shop_id,active))
+    c.execute("""INSERT INTO shop_settings(account_id,key,value)
+                 SELECT account_id,%s,value FROM shop_settings WHERE account_id=%s AND key=%s""",
+              (planning.settings_key(pid),shop_id,planning.settings_key(active)))
+    _audit(c,u,acc["workspace_id"],"plan/draft",{"shop":shop_id,"plan":pid})
+    planning.fill(c,shop_id,u["id"],pid)
+    return {"id":pid}
+
+
+@router.post("/api/shops/{shop_id}/plan/activate/{plan_id}")
+def plan_activate(shop_id: int, plan_id: int, u=Depends(current_user), c=Depends(conn)):
+    from . import planning
+    acc = _role(c,u,shop_id,"editor")
+    planning.plan_base(c,shop_id,plan_id)
+    c.execute("""INSERT INTO shop_settings(account_id,key,value) VALUES (%s,'plan_active',%s)
+                 ON CONFLICT(account_id,key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()""",
+              (shop_id,json.dumps(plan_id)))
+    _audit(c,u,acc["workspace_id"],"plan/activate",{"shop":shop_id,"plan":plan_id})
+    c.commit()
+    return {"ok":True}
+
+
 @router.post("/api/shops/{shop_id}/plan/auto")
-def plan_auto(shop_id: int, u=Depends(current_user), c=Depends(conn)):
+def plan_auto(shop_id: int, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     """Авто-построение фоном: главные запросы → сезонность (Wildbox) → авто-ячейки. Ручные ячейки не трогаем."""
     from . import planning
     acc = _role(c, u, shop_id, "editor")
-    if c.execute("SELECT 1 FROM plan_runs WHERE account_id=%s AND status='running' AND started_at > now() - interval '1 hour'", (shop_id,)).fetchone():
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
+    if c.execute("SELECT 1 FROM plan_runs WHERE account_id=%s AND plan_id=%s AND status='running' AND started_at > now() - interval '1 hour'", (shop_id, plan_id)).fetchone():
         raise HTTPException(400, "Построение уже идёт")
-    planning.start(shop_id, u["id"])
+    planning.start(shop_id, u["id"], plan_id)
     _audit(c, u, acc["workspace_id"], "plan/auto", {"shop": shop_id})
     c.commit()
     return {"ok": True}
@@ -483,9 +665,11 @@ class PlanCellIn(BaseModel):
 
 
 @router.put("/api/shops/{shop_id}/plan/cell")
-def plan_cell(shop_id: int, body: PlanCellIn, u=Depends(current_user), c=Depends(conn)):
+def plan_cell(shop_id: int, body: PlanCellIn, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     from . import planning
     acc = _role(c, u, shop_id, "editor")
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
     if body.field not in ("qty", "price", "cost"):
         raise HTTPException(400, "Править можно штуки, цену и себестоимость")
     if body.value is not None and not 0 <= body.value <= 100_000_000:
@@ -493,13 +677,13 @@ def plan_cell(shop_id: int, body: PlanCellIn, u=Depends(current_user), c=Depends
     m = body.month.replace(day=1)
     f = body.field
     if body.value is None:                                                                   
-        c.execute(f"UPDATE plan_cells SET {f}_src='auto' WHERE account_id=%s AND nm_id=%s AND month=%s", (shop_id, body.nm_id, m))
+        c.execute(f"UPDATE {planning.version_table('plan_cells', plan_id)} SET {f}_src='auto' WHERE account_id=%s AND plan_id=%s AND nm_id=%s AND month=%s", (shop_id, plan_id, body.nm_id, m))
         c.commit()
-        planning.fill(c, shop_id, u["id"])
+        planning.fill(c, shop_id, u["id"], plan_id)
     else:
-        c.execute(f"""INSERT INTO plan_cells(account_id,nm_id,month,{f},{f}_src,updated_by) VALUES (%s,%s,%s,%s,'manual',%s)
-                      ON CONFLICT (account_id,nm_id,month) DO UPDATE SET {f}=EXCLUDED.{f}, {f}_src='manual', updated_by=EXCLUDED.updated_by,
-                      updated_at=now()""", (shop_id, body.nm_id, m, body.value, u["id"]))
+        c.execute(f"""INSERT INTO {planning.version_table('plan_cells', plan_id)} AS plan_cells(account_id,plan_id,nm_id,month,{f},{f}_src,updated_by) VALUES (%s,%s,%s,%s,%s,'manual',%s)
+                      ON CONFLICT (account_id,plan_id,nm_id,month) DO UPDATE SET {f}=EXCLUDED.{f}, {f}_src='manual', updated_by=EXCLUDED.updated_by,
+                      updated_at=now()""", (shop_id, plan_id, body.nm_id, m, body.value, u["id"]))
     _audit(c, u, acc["workspace_id"], "plan/cell", {"shop": shop_id, **body.model_dump(mode="json")})
     c.commit()
     return {"ok": True}
@@ -514,28 +698,30 @@ class PlanItemIn(BaseModel):
 
 
 @router.put("/api/shops/{shop_id}/plan/item")
-def plan_item(shop_id: int, body: PlanItemIn, u=Depends(current_user), c=Depends(conn)):
+def plan_item(shop_id: int, body: PlanItemIn, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     """Главный запрос артикула вручную (сезонность подтянется при следующем авто-построении) и доля рекламы."""
     from . import planning
     acc = _role(c, u, shop_id, "editor")
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
     if body.method is not None:
         if body.method not in ("auto", "sales", "query", "manual", "flat"):
             raise HTTPException(400, "Способ: auto, sales, query, manual или flat")
-        c.execute("""INSERT INTO plan_items(account_id,nm_id,method) VALUES (%s,%s,%s) ON CONFLICT (account_id,nm_id)
-                     DO UPDATE SET method=EXCLUDED.method, updated_at=now()""", (shop_id, body.nm_id, None if body.method == "auto" else body.method))
+        c.execute(f"""INSERT INTO {planning.version_table('plan_items', plan_id)} AS plan_items(account_id,plan_id,nm_id,method) VALUES (%s,%s,%s,%s) ON CONFLICT (account_id,plan_id,nm_id)
+                     DO UPDATE SET method=EXCLUDED.method, updated_at=now()""", (shop_id, plan_id, body.nm_id, None if body.method == "auto" else body.method))
         c.commit()
-        planning.fill(c, shop_id, u["id"])
+        planning.fill(c, shop_id, u["id"], plan_id)
         _audit(c, u, acc["workspace_id"], "plan/method", {"shop": shop_id, "nm_id": body.nm_id, "method": body.method})
         c.commit()
         return {"ok": True}
     q = (body.main_query or "").strip().lower()[:120] or None
-    c.execute("""INSERT INTO plan_items(account_id,nm_id,main_query,query_src) VALUES (%s,%s,%s,%s) ON CONFLICT (account_id,nm_id)
+    c.execute(f"""INSERT INTO {planning.version_table('plan_items', plan_id)} AS plan_items(account_id,plan_id,nm_id,main_query,query_src) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id,plan_id,nm_id)
                  DO UPDATE SET main_query=EXCLUDED.main_query, query_src=EXCLUDED.query_src, updated_at=now()""",
-              (shop_id, body.nm_id, q, "manual" if q else "auto"))
+              (shop_id, plan_id, body.nm_id, q, "manual" if q else "auto"))
     if body.ads_share is not None or body.reset_ads:
         if body.ads_share is not None and not 0 <= body.ads_share <= 1:
             raise HTTPException(400, "Доля рекламы — от 0 до 1")
-        c.execute("UPDATE plan_items SET ads_share=%s WHERE account_id=%s AND nm_id=%s", (None if body.reset_ads else body.ads_share, shop_id, body.nm_id))
+        c.execute(f"UPDATE {planning.version_table('plan_items', plan_id)} SET ads_share=%s WHERE account_id=%s AND plan_id=%s AND nm_id=%s", (None if body.reset_ads else body.ads_share, shop_id, plan_id, body.nm_id))
     _audit(c, u, acc["workspace_id"], "plan/item", {"shop": shop_id, **body.model_dump()})
     c.commit()
     return {"ok": True}
@@ -551,19 +737,21 @@ class PlanSettingsIn(BaseModel):
 
 
 @router.put("/api/shops/{shop_id}/plan/settings")
-def plan_settings(shop_id: int, body: PlanSettingsIn, u=Depends(current_user), c=Depends(conn)):
+def plan_settings(shop_id: int, body: PlanSettingsIn, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     from . import planning
     acc = _role(c, u, shop_id, "editor")
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
     new = {k: v for k, v in body.model_dump().items() if v is not None}
     if ("horizon" in new and new["horizon"] not in (6, 12)) or not 0 <= new.get("fixed_month", 0) <= 1_000_000_000 \
             or not 0 <= new.get("goods_lead", 0) <= 6 or not 0 <= new.get("loan_rate", 0) <= 2:
         raise HTTPException(400, "Горизонт 6/12 мес; постоянные ≥0; оплата товара за 0–6 мес; ставка 0–200 %")
-    cur = c.execute("SELECT value FROM shop_settings WHERE account_id=%s AND key='plan'", (shop_id,)).fetchone()
+    cur = c.execute("SELECT value FROM shop_settings WHERE account_id=%s AND key=%s", (shop_id, planning.settings_key(plan_id))).fetchone()
     val = {**(cur["value"] if cur else {}), **new}
-    c.execute("""INSERT INTO shop_settings(account_id,key,value) VALUES (%s,'plan',%s) ON CONFLICT (account_id,key)
-                 DO UPDATE SET value=EXCLUDED.value, updated_at=now()""", (shop_id, json.dumps(val)))
+    c.execute("""INSERT INTO shop_settings(account_id,key,value) VALUES (%s,%s,%s) ON CONFLICT (account_id,key)
+                 DO UPDATE SET value=EXCLUDED.value, updated_at=now()""", (shop_id, planning.settings_key(plan_id), json.dumps(val)))
     c.commit()
-    planning.fill(c, shop_id, u["id"])                                                
+    planning.fill(c, shop_id, u["id"], plan_id)                                                
     _audit(c, u, acc["workspace_id"], "plan/settings", {"shop": shop_id, **body.model_dump()})
     c.commit()
     return {"ok": True}
@@ -574,27 +762,31 @@ class PlanMethodAllIn(BaseModel):
 
 
 @router.put("/api/shops/{shop_id}/plan/method_all")
-def plan_method_all(shop_id: int, body: PlanMethodAllIn, u=Depends(current_user), c=Depends(conn)):
+def plan_method_all(shop_id: int, body: PlanMethodAllIn, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     """Переключить схему у всех артикулов. Ручные коэффициенты (таблица) и ручные ячейки не теряются — их можно вернуть в любой момент."""
     from . import planning
     acc = _role(c, u, shop_id, "editor")
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
     if body.method not in ("auto",) + planning.METHODS:
         raise HTTPException(400, "Схема: auto, sales, query, manual или flat")
-    for nm in planning._facts(c, shop_id, planning.base_month()):
-        c.execute("""INSERT INTO plan_items(account_id,nm_id,method) VALUES (%s,%s,%s) ON CONFLICT (account_id,nm_id)
-                     DO UPDATE SET method=EXCLUDED.method, updated_at=now()""", (shop_id, nm, None if body.method == "auto" else body.method))
+    for nm in planning._facts(c, shop_id, planning.plan_base(c, shop_id, plan_id)):
+        c.execute(f"""INSERT INTO {planning.version_table('plan_items', plan_id)} AS plan_items(account_id,plan_id,nm_id,method) VALUES (%s,%s,%s,%s) ON CONFLICT (account_id,plan_id,nm_id)
+                     DO UPDATE SET method=EXCLUDED.method, updated_at=now()""", (shop_id, plan_id, nm, None if body.method == "auto" else body.method))
     c.commit()
-    stat = planning.fill(c, shop_id, u["id"])
+    stat = planning.fill(c, shop_id, u["id"], plan_id)
     _audit(c, u, acc["workspace_id"], "plan/method_all", {"shop": shop_id, "method": body.method})
     c.commit()
     return {"ok": True, "stat": stat}
 
 
 @router.get("/api/shops/{shop_id}/plan/scenarios")
-def plan_scenarios(shop_id: int, u=Depends(current_user), c=Depends(conn)):
+def plan_scenarios(shop_id: int, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     from . import planning
     _role(c, u, shop_id, "viewer")
-    return jsonable_encoder(planning.scenarios(c, shop_id))
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
+    return jsonable_encoder(planning.scenarios(c, shop_id, plan_id))
 
 
                                                                       
@@ -698,10 +890,12 @@ def excl_batch(shop_id: int, body: ExclBatch, u=Depends(current_user), c=Depends
 
 
 @router.get("/api/shops/{shop_id}/plan/cash")
-def plan_cash(shop_id: int, u=Depends(current_user), c=Depends(conn)):
+def plan_cash(shop_id: int, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     from . import planning
     _role(c, u, shop_id, "viewer")
-    return jsonable_encoder({**planning.cashflow(c, shop_id), "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
+    return jsonable_encoder({**planning.cashflow(c, shop_id, plan_id), "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
 
 
 class CashCellIn(BaseModel):
@@ -711,19 +905,21 @@ class CashCellIn(BaseModel):
 
 
 @router.put("/api/shops/{shop_id}/plan/cash")
-def plan_cash_set(shop_id: int, body: CashCellIn, u=Depends(current_user), c=Depends(conn)):
+def plan_cash_set(shop_id: int, body: CashCellIn, plan_id: int | None = None, u=Depends(current_user), c=Depends(conn)):
     from . import planning
     acc = _role(c, u, shop_id, "editor")
+    plan_id = planning.active_id(c, shop_id) if plan_id is None else plan_id
+    planning.plan_base(c, shop_id, plan_id)
     if body.field not in {k for k, _ in planning.CASH_MANUAL}:
         raise HTTPException(400, "Нет такой строки")
     m = body.month.replace(day=1)
     if body.value is None or body.value == 0:
-        c.execute("DELETE FROM plan_cash WHERE account_id=%s AND month=%s AND field=%s", (shop_id, m, body.field))
+        c.execute(f"DELETE FROM {planning.version_table('plan_cash', plan_id)} WHERE account_id=%s AND plan_id=%s AND month=%s AND field=%s", (shop_id, plan_id, m, body.field))
     else:
         if not 0 <= body.value <= 10_000_000_000:
             raise HTTPException(400, "Сумма — положительное число")
-        c.execute("""INSERT INTO plan_cash(account_id,month,field,value,updated_by) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id,month,field)
-                     DO UPDATE SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by""", (shop_id, m, body.field, body.value, u["id"]))
+        c.execute(f"""INSERT INTO {planning.version_table('plan_cash', plan_id)} AS plan_cash(account_id,plan_id,month,field,value,updated_by) VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (account_id,plan_id,month,field)
+                     DO UPDATE SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by""", (shop_id, plan_id, m, body.field, body.value, u["id"]))
     _audit(c, u, acc["workspace_id"], "plan/cash", {"shop": shop_id, **body.model_dump(mode="json")})
     c.commit()
     return {"ok": True}
@@ -758,10 +954,20 @@ def pf_item(shop_id: int, nm: int, u=Depends(current_user), c=Depends(conn)):
     comp = c.execute("SELECT 1 FROM competitors WHERE account_id=%s AND comp_nm_id=%s", (shop_id, nm)).fetchone()
     if not own and not comp:
         raise HTTPException(404, "Артикул не из магазина и не из его конкурентов")
-    snaps = c.execute("SELECT id, taken_at, source, slots FROM photo_snaps WHERE nm_id=%s ORDER BY taken_at DESC LIMIT 60", (nm,)).fetchall()
+    snaps = c.execute("SELECT * FROM photo_snaps WHERE nm_id=%s ORDER BY taken_at DESC, id DESC LIMIT 61", (nm,)).fetchall()
+    observations = snaps
+    by_id = {s['id']: s for s in observations}
+    parents = {s.get('coverage_parent') for s in observations}
+    snaps = [{**s, 'taken_at': by_id.get(s.get('coverage_parent'), s)['taken_at']}
+             for s in observations if s['id'] not in parents]
     prices = photo_prices.periods(c, shop_id, nm, snaps) if own else {}
     entry = photo_entry.periods(c, shop_id, nm, snaps) if own else {}
-    sl = {s["id"]: [x["hash"] for x in s["slots"]] for s in snaps}
+    sl = {s["id"]: [x["hash"] for x in s["slots"]] for s in observations}
+    for s in observations:
+        parent = s.get('coverage_parent')
+        if parent:
+            prices[parent] = prices.get(s['id'])
+            entry[parent] = entry.get(s['id'])
     events = []
     from datetime import timedelta
     from .config import today_msk
@@ -799,7 +1005,7 @@ def pf_item(shop_id: int, nm: int, u=Depends(current_user), c=Depends(conn)):
         cur_period["prices"] = prices.get(snaps[0]["id"])
         cur_period["entry"] = entry.get(snaps[0]["id"])
     return jsonable_encoder({"nm_id": nm, "own": bool(own), "current": sl.get(snaps[0]["id"]) if snaps else None, "current_period": cur_period,
-                             "taken_at": snaps[0]["taken_at"] if snaps else None, "events": events})
+                             "expanded_at": observations[0]["taken_at"] if observations and observations[0].get("coverage_parent") else None, "taken_at": observations[0]["taken_at"] if observations else None, "events": events})
 
 
 @router.post("/api/shops/{shop_id}/photo_funnel/{nm}/snap")
@@ -1219,3 +1425,45 @@ def heatmap_start(shop_id: int, nm: int, u=Depends(current_user), c=Depends(conn
     _role(c,u,shop_id,'editor')
     query_heatmap.start(c,u,shop_id,nm)
     return jsonable_encoder(query_heatmap.read(c,u,shop_id,nm))
+
+
+@router.post('/api/shops/{shop_id}/review_points/import')
+async def review_points_import(shop_id: int, request: Request, observed_at: str, u=Depends(current_user), c=Depends(conn)):
+    import csv
+    import io
+    from datetime import datetime, timezone
+    from zipfile import ZipFile, BadZipFile
+    from openpyxl import load_workbook
+    from .product_observations import point_rows, observe_points
+    acc = _role(c,u,shop_id,'editor')
+    if acc['marketplace'] != 'wb':
+        raise HTTPException(400, 'Импорт доступен для WB.')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 5_000_000:
+            raise HTTPException(413, 'Максимальный размер файла 5 МБ.')
+        raw.extend(chunk)
+    try:
+        at = datetime.fromisoformat(observed_at)
+        if at.tzinfo is None or at > datetime.now(timezone.utc):
+            raise ValueError('Укажите прошедшее время наблюдения с часовым поясом.')
+        if raw.startswith(b'PK'):
+            with ZipFile(io.BytesIO(raw)) as archive:
+                if sum(i.file_size for i in archive.infolist()) > 25_000_000:
+                    raise ValueError('Слишком большая распакованная книга.')
+            book = load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+            try:
+                states = point_rows(book.active.iter_rows(values_only=True))
+            finally:
+                book.close()
+        else:
+            lines = raw.decode('utf-8-sig')
+            delimiter = ';' if ';' in lines.split('\n',1)[0] else ','
+            states = point_rows(csv.reader(io.StringIO(lines),delimiter=delimiter))
+        changes = observe_points(c,shop_id,states,at)
+    except (ValueError, BadZipFile, KeyError, OSError) as exc:
+        c.rollback()
+        raise HTTPException(400, str(exc) if type(exc) is ValueError else 'Не удалось прочитать файл.') from None
+    _audit(c,u,acc['workspace_id'],'review_points/import',{'rows':len(states),'changes':changes})
+    c.commit()
+    return {'rows':len(states),'changes':changes}

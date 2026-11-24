@@ -103,7 +103,7 @@ def plan(c, shop: int, pid: int) -> dict:
 
 
 def _refs(c, pid: int, wanted: list) -> list[int]:
-    own = [r["id"] for r in c.execute("SELECT id FROM vis_files WHERE project_id=%s AND kind='source' ORDER BY id", (pid,))]
+    own = [r["id"] for r in visual.render_sources(c, pid)]
     ids = [int(x) for x in wanted if str(x).isdigit() and int(x) in own]
     return (ids or own[:3])[:6]
 
@@ -135,7 +135,7 @@ NO_SRC = ("Нет фото нашего товара: рисуем только 
 
 def own_sources(c, shop: int, pid: int) -> int:
     """Сколько своих исходников у проекта; нет — пробуем взять фото своей карточки с маркетплейса."""
-    n = c.execute("SELECT count(*) n FROM vis_files WHERE project_id=%s AND account_id=%s AND kind='source'", (pid, shop)).fetchone()["n"]
+    n = len(visual.render_sources(c, pid))
     if not n:
         n = visual.ensure_sources(c, shop, pid, None)
         c.commit()

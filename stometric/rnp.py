@@ -118,25 +118,28 @@ def plan(c, shop, m: date, bp: dict, bp0: float) -> dict[int, dict]:
     Кэш в процессе: параметры юнит-экономики (логистика из отчёта реализации) считаются долго, а план меняется редко."""
     import time
     from .tabcache import version
-    ver = (c.execute("SELECT max(updated_at) t FROM plan_cells WHERE account_id=%s AND month=%s", (shop, m)).fetchone()["t"],
+    from . import planning
+    pid = planning.active_id(c, shop)
+    ver = (pid, c.execute(f"SELECT max(updated_at) t FROM {planning.version_table('plan_cells', pid)} WHERE account_id=%s AND {planning.plan_column(c)}=%s AND month=%s", (shop, pid, m)).fetchone()["t"],
            version(c, shop))
     hit = _PLAN.get((shop, m))
     if hit and hit[0] == ver and time.time() - hit[1] < 3600:
         return hit[2]
-    out = _plan(c, shop, m, bp, bp0)
+    out = _plan(c, shop, m, bp, bp0, pid)
     _PLAN[(shop, m)] = (ver, time.time(), out)
     return out
 
 
-def _plan(c, shop, m: date, bp: dict, bp0: float) -> dict[int, dict]:
+def _plan(c, shop, m: date, bp: dict, bp0: float, pid=None) -> dict[int, dict]:
     from . import planning
-    cells = {r["nm_id"]: r for r in c.execute("SELECT * FROM plan_cells WHERE account_id=%s AND month=%s", (shop, m))}
+    pid = planning.active_id(c, shop) if pid is None else pid
+    cells = {r["nm_id"]: r for r in c.execute(f"SELECT * FROM {planning.version_table('plan_cells', pid)} WHERE account_id=%s AND {planning.plan_column(c)}=%s AND month=%s", (shop, pid, m))}
     if not cells:
         return {}
-    st = planning.settings(c, shop)
-    items = {r["nm_id"]: r for r in c.execute("SELECT * FROM plan_items WHERE account_id=%s", (shop,))}
+    st = planning.settings(c, shop, pid)
+    items = {r["nm_id"]: r for r in c.execute(f"SELECT * FROM {planning.version_table('plan_items', pid)} WHERE account_id=%s AND {planning.plan_column(c)}=%s", (shop, pid))}
     params = planning._unit_params(c, shop)
-    facts = planning._facts(c, shop, planning.add_months(m, -1))
+    facts = planning._facts(c, shop, planning.plan_base(c, shop, pid) if pid else planning.add_months(m, -1))
     regime, rate = planning._tax(c, shop)
     qty_tot = sum(float(x.get("qty") or 0) for x in cells.values())
     out = {}

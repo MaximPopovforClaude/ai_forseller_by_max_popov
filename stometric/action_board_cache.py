@@ -31,7 +31,7 @@ def window(data, days):
     rows = []
     for r in data['rows']:
         row = dict(r)
-        for field in ('orders', 'actions', 'ads', 'price_spp_days'):
+        for field in ('orders', 'actions', 'ads', 'price_spp_days', 'spp_days'):
             if field in r:
                 start = previous if field == 'orders' and data.get('mp', 'wb') == 'wb' else first
                 row[field] = {d: v for d, v in r[field].items() if start <= d <= last}
@@ -68,6 +68,13 @@ def precompute(c, shop, mp, log=print):
         return
     import json
     end = today_msk()
+    if mp == 'wb':
+        from .keyword_evidence import restore
+        try:
+            restore(c, shop)
+        except Exception as exc:
+            c.rollback()
+            log(f'  Показатели рекламных ключей: {type(exc).__name__}')
     prepared = None
     for key, fn in ((BASE, lambda cc: base(cc, shop, end)),
                     (CHARTS, lambda cc: action_charts.get(cc, shop, end))):

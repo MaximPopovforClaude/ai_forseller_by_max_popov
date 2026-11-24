@@ -15,15 +15,19 @@ def price_spp(row):
     return round(float(amount) / orders, 2) if orders and amount is not None else None
 
 
-def daily_prices(c, shop, start, end, nms=None):
+def daily_prices(c, shop, start, end, nms=None, *, percentages=None):
     """Small, optional WB projection; no current-price fallback for historical days."""
     out = {}
     for row in c.execute('''SELECT d.nm_id, d.day, (d.data->>'orders')::numeric orders,
-            (d.data->>'orders_sum_spp')::numeric orders_sum_spp
+            (d.data->>'orders_sum_spp')::numeric orders_sum_spp, (d.data->>'orders_sum')::numeric gross
         FROM agg_nm_day d JOIN agg_state s ON s.account_id=d.account_id AND s.name='nm_day'
             AND d.day BETWEEN s.covered_from AND s.covered_to
         WHERE d.account_id=%s AND d.day BETWEEN %s AND %s
           AND (%s::bigint[] IS NULL OR d.nm_id=ANY(%s::bigint[]))''', (shop, start, end, nms, nms)):
+        if percentages is not None:
+            gross, net = row.get('gross'), row['orders_sum_spp']
+            pct = round(float((1-net/gross)*100), 2) if row['orders'] and gross and gross>0 and net is not None else None
+            percentages.setdefault(row['nm_id'], {})[row['day'].isoformat()] = pct
         out.setdefault(row['nm_id'], {})[row['day'].isoformat()] = price_spp(row)
     return out
 

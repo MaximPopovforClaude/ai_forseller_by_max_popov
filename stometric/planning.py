@@ -20,8 +20,45 @@ def base_month() -> date:
     return add_months(today_msk().replace(day=1), -1)
 
 
-def settings(c, shop: int) -> dict:
-    r = c.execute("SELECT value FROM shop_settings WHERE account_id=%s AND key='plan'", (shop,)).fetchone()
+def version_table(name, plan_id):
+                                                                                    
+    if name not in ("plan_items", "plan_cells", "plan_cash"):
+        raise ValueError("Unknown plan table")
+    return "draft_" + name if plan_id else name
+
+
+def plan_column(c):
+    return "0" if getattr(c, "frozen_plan", False) is True else "plan_id"
+
+
+def active_id(c, shop):
+    row = c.execute("SELECT value FROM shop_settings WHERE account_id=%s AND key='plan_active'", (shop,)).fetchone()
+    return int(row["value"]) if row else 0
+
+
+def plan_base(c, shop, plan_id):
+    if not plan_id:
+        return base_month()
+    row = c.execute("SELECT base_month FROM plan_versions WHERE account_id=%s AND id=%s", (shop, plan_id)).fetchone()
+    if not row:
+        from fastapi import HTTPException
+        raise HTTPException(404, "План не найден в магазине")
+    return row["base_month"]
+
+
+def versions(c, shop):
+    if getattr(c, "frozen_plan", False) is True:
+        return []
+    return [{"id": 0, "title": "Первый план", "base_month": base_month()}] + list(c.execute(
+        "SELECT id,title,base_month FROM plan_versions WHERE account_id=%s ORDER BY id", (shop,)))
+
+
+def settings_key(plan_id):
+    return f"plan:{plan_id}" if plan_id else "plan"
+
+
+def settings(c, shop: int, plan_id=0) -> dict:
+    r = c.execute("SELECT value FROM shop_settings WHERE account_id=%s AND key=%s", (shop, settings_key(plan_id))).fetchone()
     return {"horizon": HORIZON, "fixed_month": 0.0, **(r["value"] if r else {})}
 
 
@@ -74,14 +111,15 @@ METRICS = [("qty", "Количество продаж, шт", "int"), ("price", 
            ("tax", "Налог, руб", "money"), ("profit", "Чистая прибыль, руб", "money"), ("profit_pct", "Рентабельность, %", "share")]
 
 
-def table(c, shop: int) -> dict:
+def table(c, shop: int, plan_id=None) -> dict:
     """План по артикулам × месяцам: вводные (штуки, цена, с/с с источником) + все расчётные показатели; итог по компании по месяцам."""
-    st = settings(c, shop)
-    base = base_month()
-    months = [add_months(base, i) for i in range(1, int(st["horizon"]) + 1)]
-    items = {r["nm_id"]: r for r in c.execute("SELECT * FROM plan_items WHERE account_id=%s", (shop,))}
+    plan_id = active_id(c, shop) if plan_id is None else plan_id
+    st = settings(c, shop, plan_id)
+    base = plan_base(c, shop, plan_id)
+    months = [add_months(base_month(), i) for i in range(1, int(st["horizon"]) + 1)]
+    items = {r["nm_id"]: r for r in c.execute(f"SELECT * FROM {version_table('plan_items', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s", (shop, plan_id))}
     cells = {}
-    for r in c.execute("SELECT * FROM plan_cells WHERE account_id=%s AND month = ANY(%s)", (shop, months)):
+    for r in c.execute(f"SELECT * FROM {version_table('plan_cells', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s AND month = ANY(%s)", (shop, plan_id, months)):
         cells[(r["nm_id"], r["month"])] = r
     params = _unit_params(c, shop)
     facts = _facts(c, shop, base)
@@ -117,8 +155,8 @@ def table(c, shop: int) -> dict:
         t["margin_pct"] = t["margin"] / t["revenue_company"] if t.get("revenue_company") else None
         t["profit_pct"] = t["profit"] / t["revenue"] if t.get("revenue") else None
         t["price"] = t["revenue"] / t["qty"] if t.get("qty") else None
-    run = c.execute("SELECT id, status, progress, started_at, finished_at FROM plan_runs WHERE account_id=%s ORDER BY id DESC LIMIT 1",
-                    (shop,)).fetchone()
+    run = c.execute(f"SELECT id, status, progress, started_at, finished_at FROM plan_runs WHERE account_id=%s AND {plan_column(c)}=%s ORDER BY id DESC LIMIT 1",
+                    (shop, plan_id)).fetchone()
     return {"base_month": base.isoformat(), "months": [m.isoformat() for m in months], "metrics": METRICS, "rows": rows,
             "total": {m.isoformat(): v for m, v in total.items()}, "settings": st, "tax": {"regime": regime, "rate": rate}, "run": run}
 
@@ -128,9 +166,9 @@ def _season(c, query: str) -> dict[date, dict]:
     return {r["month"]: r for r in c.execute("SELECT month, frequency, price, wprice FROM plan_season WHERE query=%s", (query,))}
 
 
-def fetch_season(c, call, query: str) -> int:
+def fetch_season(c, call, query: str, reference: date | None = None) -> int:
     """Помесячная частотность и средний чек выдачи по запросу (Wildbox seasonality.predict, шаг — месяц) за ~2 года."""
-    frm = add_months(base_month(), -26).isoformat()
+    frm = min(add_months(base_month(), -26), add_months(reference or base_month(), -12)).isoformat()
     res = call("get_external_analytics", schema_name="external.seasonality.predict", extra_fields="price,weighted_price",
                params={"wb_search": query, "month_width": True, "date_from": frm}) or {}
     n = 0
@@ -239,14 +277,15 @@ def _auto_method(it: dict, own: dict, ref: dict, months: list[date], base: date)
     return "query"
 
 
-def fill(c, shop: int, user_id: int | None = None) -> dict:
+def fill(c, shop: int, user_id: int | None = None, plan_id=None) -> dict:
     """Заполнить авто-ячейки плана выбранной на артикул схемой (ручные ячейки не трогаем)."""
-    st = settings(c, shop)
-    base = base_month()
-    months = [add_months(base, i) for i in range(1, int(st["horizon"]) + 1)]
+    plan_id = active_id(c, shop) if plan_id is None else plan_id
+    st = settings(c, shop, plan_id)
+    base = plan_base(c, shop, plan_id)
+    months = [add_months(base_month(), i) for i in range(1, int(st["horizon"]) + 1)]
     facts = _facts(c, shop, base)
     params = _unit_params(c, shop)
-    items = {r["nm_id"]: r for r in c.execute("SELECT * FROM plan_items WHERE account_id=%s", (shop,))}
+    items = {r["nm_id"]: r for r in c.execute(f"SELECT * FROM {version_table('plan_items', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s", (shop, plan_id))}
     own_all = _own_monthly(c, shop, add_months(base, -13), add_months(months[-1], -11) - timedelta(days=1))
     refs = _manual_ref(c, shop)
     stat = {k: 0 for k in METHODS} | {"flat_fallback": 0}
@@ -260,28 +299,29 @@ def fill(c, shop: int, user_id: int | None = None) -> dict:
         cost = (params.get(nm) or {}).get("cost")
         for m, (qty, price, ok) in zip(months, _project(method, f, own, season, ref, months, base)):
             stat[method if ok else "flat_fallback"] += 1
-            c.execute("""INSERT INTO plan_cells(account_id,nm_id,month,qty,qty_src,price,price_src,cost,cost_src,updated_by,method)
-                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'auto',%s,%s) ON CONFLICT (account_id,nm_id,month) DO UPDATE SET method=EXCLUDED.method,
+            c.execute(f"""INSERT INTO {version_table('plan_cells', plan_id)} AS plan_cells(account_id,plan_id,nm_id,month,qty,qty_src,price,price_src,cost,cost_src,updated_by,method)
+                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'auto',%s,%s) ON CONFLICT (account_id,plan_id,nm_id,month) DO UPDATE SET method=EXCLUDED.method,
                            qty=CASE WHEN plan_cells.qty_src='manual' THEN plan_cells.qty ELSE EXCLUDED.qty END,
                            qty_src=CASE WHEN plan_cells.qty_src='manual' THEN 'manual' ELSE EXCLUDED.qty_src END,
                            price=CASE WHEN plan_cells.price_src='manual' THEN plan_cells.price ELSE EXCLUDED.price END,
                            price_src=CASE WHEN plan_cells.price_src='manual' THEN 'manual' ELSE EXCLUDED.price_src END,
                            cost=CASE WHEN plan_cells.cost_src='manual' THEN plan_cells.cost ELSE EXCLUDED.cost END,
                            cost_src=CASE WHEN plan_cells.cost_src='manual' THEN 'manual' ELSE 'auto' END, updated_at=now()""",
-                      (shop, nm, m, qty, "auto" if ok else "flat", price, "auto" if price != f["price"] else "flat", cost, user_id,
+                      (shop, plan_id, nm, m, qty, "auto" if ok else "flat", price, "auto" if price != f["price"] else "flat", cost, user_id,
                        method if ok else "flat"))
     c.commit()
     return stat
 
 
-def scenarios(c, shop: int) -> dict:
+def scenarios(c, shop: int, plan_id=None) -> dict:
     """Сравнение схем: итог по компании по месяцам для каждой схемы на всех артикулах (без ручных правок ячеек)."""
-    st = settings(c, shop)
-    base = base_month()
-    months = [add_months(base, i) for i in range(1, int(st["horizon"]) + 1)]
+    plan_id = active_id(c, shop) if plan_id is None else plan_id
+    st = settings(c, shop, plan_id)
+    base = plan_base(c, shop, plan_id)
+    months = [add_months(base_month(), i) for i in range(1, int(st["horizon"]) + 1)]
     facts = _facts(c, shop, base)
     params = _unit_params(c, shop)
-    items = {r["nm_id"]: r for r in c.execute("SELECT * FROM plan_items WHERE account_id=%s", (shop,))}
+    items = {r["nm_id"]: r for r in c.execute(f"SELECT * FROM {version_table('plan_items', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s", (shop, plan_id))}
     own_all = _own_monthly(c, shop, add_months(base, -13), add_months(months[-1], -11) - timedelta(days=1))
     refs = _manual_ref(c, shop)
     regime, rate = _tax(c, shop)
@@ -316,11 +356,12 @@ def scenarios(c, shop: int) -> dict:
     return {"months": [m.isoformat() for m in months], "scenarios": out, "articles": sum(1 for f in facts.values() if f["qty"])}
 
 
-def auto_build(shop: int, user_id: int | None = None, call=None) -> dict:
+def auto_build(shop: int, user_id: int | None = None, call=None, plan_id=None) -> dict:
     """Полное авто-построение: главные запросы (где не заданы вручную) → сезонность по запросам → заполнение. Фоном."""
     from . import market
     with db.connect() as c:
-        run = c.execute("INSERT INTO plan_runs(account_id,user_id) VALUES (%s,%s) RETURNING id", (shop, user_id)).fetchone()["id"]
+        plan_id = active_id(c, shop) if plan_id is None else plan_id
+        run = c.execute("INSERT INTO plan_runs(account_id,plan_id,user_id) VALUES (%s,%s,%s) RETURNING id", (shop, plan_id, user_id)).fetchone()["id"]
         c.commit()
         prog = {"step": "start"}
 
@@ -332,10 +373,11 @@ def auto_build(shop: int, user_id: int | None = None, call=None) -> dict:
             tok = market.shop_token(c, shop)
             if call is None and tok:
                 call = lambda tool, **a: market._call(tok, tool, **a)              
-            facts = _facts(c, shop, base_month())
+            reference = plan_base(c, shop, plan_id)
+            facts = _facts(c, shop, reference)
             nms = [nm for nm, f in sorted(facts.items(), key=lambda x: -x[1]["qty"]) if f["qty"] > 0]
             if call:
-                items = {r["nm_id"]: r for r in c.execute("SELECT * FROM plan_items WHERE account_id=%s", (shop,))}
+                items = {r["nm_id"]: r for r in c.execute(f"SELECT * FROM {version_table('plan_items', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s", (shop, plan_id))}
                 todo = [nm for nm in nms if not (items.get(nm) or {}).get("main_query") or (items.get(nm) or {}).get("query_src") == "subject"]
                 prog.update(step="запросы", total=len(todo), done=0)
                 save()
@@ -357,19 +399,19 @@ def auto_build(shop: int, user_id: int | None = None, call=None) -> dict:
                         subj = (c.execute("SELECT subject FROM nomenclature WHERE account_id=%s AND nm_id=%s", (shop, nm)).fetchone() or {}).get("subject")
                         q, src = (subj.lower(), "subject") if subj else (None, "auto")
                     if q:
-                        c.execute("""INSERT INTO plan_items(account_id,nm_id,main_query,query_src) VALUES (%s,%s,%s,%s) ON CONFLICT (account_id,nm_id)
+                        c.execute(f"""INSERT INTO {version_table('plan_items', plan_id)} AS plan_items(account_id,plan_id,nm_id,main_query,query_src) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id,plan_id,nm_id)
                                      DO UPDATE SET main_query=EXCLUDED.main_query, query_src=EXCLUDED.query_src, updated_at=now()
-                                     WHERE plan_items.query_src<>'manual'""", (shop, nm, q, src))
+                                     WHERE plan_items.query_src<>'manual'""", (shop, plan_id, nm, q, src))
                         c.commit()
                     prog["done"] += 1
                     save()
-                queries = sorted({r["main_query"] for r in c.execute("SELECT main_query FROM plan_items WHERE account_id=%s AND main_query IS NOT NULL", (shop,))})
-                need = [q for q in queries if not c.execute("SELECT 1 FROM plan_season WHERE query=%s AND fetched_at > now() - interval '20 days' LIMIT 1", (q,)).fetchone()]
+                queries = sorted({r["main_query"] for r in c.execute(f"SELECT main_query FROM {version_table('plan_items', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s AND main_query IS NOT NULL", (shop, plan_id))})
+                need = [q for q in queries if not c.execute("SELECT 1 FROM plan_season WHERE query=%s AND month=%s AND fetched_at > now() - interval '20 days' LIMIT 1", (q,add_months(reference,-12))).fetchone()]
                 prog.update(step="сезонность", total=len(need), done=0)
                 save()
                 for q in need:
                     try:
-                        fetch_season(c, call, q)
+                        fetch_season(c, call, q, reference)
                     except Exception as e:                
                         c.rollback()
                         prog["last_error"] = str(e)[:160]
@@ -377,7 +419,7 @@ def auto_build(shop: int, user_id: int | None = None, call=None) -> dict:
                     save()
             else:
                 prog["note"] = "Wildbox не подключён — план плоский по базовому месяцу"
-            prog.update(step="готово", **fill(c, shop, user_id))
+            prog.update(step="готово", **fill(c, shop, user_id, plan_id))
             save("done")
         except Exception as e:                
             c.rollback()
@@ -386,8 +428,8 @@ def auto_build(shop: int, user_id: int | None = None, call=None) -> dict:
         return prog
 
 
-def start(shop: int, user_id: int | None) -> None:
-    threading.Thread(target=auto_build, args=(shop, user_id), daemon=True).start()
+def start(shop: int, user_id: int | None, plan_id=None) -> None:
+    threading.Thread(target=auto_build, args=(shop, user_id), kwargs={"plan_id": plan_id}, daemon=True).start()
 
 
                                           
@@ -397,12 +439,13 @@ CASH_MANUAL = [("loan_in", "Получение кредитов и займов"
 CASH_DEFAULTS = {"start_cash": 0.0, "goods_lead": 2, "loan_rate": 0.25, "tax_quarterly": True}
 
 
-def cashflow(c, shop: int) -> dict:
+def cashflow(c, shop: int, plan_id=None) -> dict:
     """ДДС и баланс по месяцам плана. Как в ССП: товар оплачивается за goods_lead мес. до продажи (себестоимость продаж месяца m+lead),
     налог — поквартально (в 3-й месяц квартала за квартал) или помесячно, НДС = (выручка − оплата товаров) × ставка НДС магазина,
     проценты = кредиты на начало месяца × ставка / 12. Склад в с/с: текущие остатки × с/с + оплаченный товар − с/с проданного."""
     from .manager import stocks
-    t = table(c, shop)
+    plan_id = active_id(c, shop) if plan_id is None else plan_id
+    t = table(c, shop, plan_id)
     st = {**CASH_DEFAULTS, **t["settings"]}
     months = [date.fromisoformat(m) for m in t["months"]]
     tot = {date.fromisoformat(m): v for m, v in t["total"].items()}
@@ -412,7 +455,7 @@ def cashflow(c, shop: int) -> dict:
     vat = c.execute("SELECT vat_rate FROM tax_settings WHERE account_id=%s ORDER BY valid_from DESC LIMIT 1", (shop,)).fetchone()
     vat_rate = float((vat or {}).get("vat_rate") or 0)
     manual = {(r["month"], r["field"]): float(r["value"]) for r in c.execute(
-        "SELECT month, field, value FROM plan_cash WHERE account_id=%s AND month = ANY(%s)", (shop, months))}
+        f"SELECT month, field, value FROM {version_table('plan_cash', plan_id)} WHERE account_id=%s AND {plan_column(c)}=%s AND month = ANY(%s)", (shop, plan_id, months))}
     params = _unit_params(c, shop)
     stk = stocks(c, shop)
     inv0 = sum((stk.get(nm) or {}).get("total", 0) * (p.get("cost") or 0) for nm, p in params.items())

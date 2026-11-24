@@ -241,15 +241,17 @@ def in_window(s: dict, now: datetime | None = None) -> bool:
     return a <= t < b if a < b else (t >= a or t < b)
 
 
-def notify(c, uid: int, chat_id: int, text: str) -> bool:
+def notify(c, uid: int, chat_id: int, text: str, *, shop=None, kind=None) -> bool:
     """Уведомление пользователю: в его окне — сразу, вне окна — в очередь (уйдёт, когда окно откроется)."""
     if not c.execute("SELECT 1 FROM users WHERE id=%s AND is_active", (uid,)).fetchone():
         return False
-    s = c.execute("SELECT send_from, send_to FROM notify_settings WHERE user_id=%s", (uid,)).fetchone() or {}
+    s = c.execute("SELECT chat_id, send_from, send_to FROM notify_settings WHERE user_id=%s", (uid,)).fetchone() or {}
+    if shop is not None and s.get("chat_id") != chat_id:
+        return False
     if in_window(s):
         b = bot_of(c, uid)
         return bool(b.token) and b.send(chat_id, text)
-    c.execute("INSERT INTO notify_queue(user_id,chat_id,text) VALUES (%s,%s,%s)", (uid, chat_id, text))
+    c.execute("INSERT INTO notify_queue(user_id,chat_id,text,account_id,kind) VALUES (%s,%s,%s,%s,%s)", (uid, chat_id, text, shop, kind))
     c.commit()
     return True
 
@@ -257,12 +259,22 @@ def notify(c, uid: int, chat_id: int, text: str) -> bool:
 def flush_queue(c) -> int:
     """Накопленное за ночь — тем, у кого окно открылось: по порядку, склеивая в сообщения до ~3500 знаков."""
     n = 0
-    for s in c.execute("""SELECT DISTINCT ON (q.user_id) q.user_id, ns.send_from, ns.send_to FROM notify_queue q
+    for s in c.execute("""SELECT DISTINCT ON (q.user_id) q.user_id, ns.chat_id, ns.kinds, ns.muted_shops, ns.send_from, ns.send_to FROM notify_queue q
                           JOIN notify_settings ns ON ns.user_id=q.user_id
                           JOIN users u ON u.id=q.user_id AND u.is_active""").fetchall():
         if not in_window(s):
             continue
-        rows = c.execute("SELECT id, chat_id, text FROM notify_queue WHERE user_id=%s ORDER BY id", (s["user_id"],)).fetchall()
+        rows = c.execute("SELECT id, chat_id, text, account_id, kind FROM notify_queue WHERE user_id=%s ORDER BY id", (s["user_id"],)).fetchall()
+        if any(r["account_id"] is not None for r in rows):
+            from .news import kind_on
+            user = c.execute("SELECT * FROM users WHERE id=%s", (s["user_id"],)).fetchone()
+            allowed = {sh["id"] for sh in auth.shops_for(c, user)} - set(s["muted_shops"] or [])
+            invalid = {r["id"] for r in rows if r["account_id"] is not None and
+                       (r["chat_id"] != s["chat_id"] or r["account_id"] not in allowed or not kind_on(s["kinds"],r["kind"]))}
+            if invalid:
+                c.execute("DELETE FROM notify_queue WHERE id=ANY(%s)", (list(invalid),))
+                c.commit()
+                rows = [r for r in rows if r["id"] not in invalid]
         b = bot_of(c, s["user_id"])
         pack, ids, first = [], [], True
         for i, r in enumerate(rows):
@@ -532,8 +544,9 @@ def _morning_jobs():
                 traceback.print_exc()
             try:                                                                                                              
                 from . import market, planning
+                plan_id = planning.active_id(c, a["id"])
                 if market.shop_token(c, a["id"]) and (today_msk().day == 2 or c.execute(
-                        "SELECT 1 FROM plan_items WHERE account_id=%s AND query_src='subject' LIMIT 1", (a["id"],)).fetchone()):
+                        f"SELECT 1 FROM {planning.version_table('plan_items',plan_id)} WHERE account_id=%s AND plan_id=%s AND query_src='subject' LIMIT 1", (a["id"], plan_id)).fetchone()):
                     print("план:", a["id"], planning.auto_build(a["id"]), flush=True)
             except Exception:                
                 c.rollback()
@@ -600,12 +613,12 @@ _BUSY_LOCK = threading.Lock()
 
 def _settings_kb(c, uid: int) -> tuple[str, dict]:
     """/settings: какие уведомления присылать — галочки (кнопка переключает)."""
-    from .news import KINDS
+    from .news import KINDS, kind_on
     s = c.execute("SELECT * FROM notify_settings WHERE user_id=%s", (uid,)).fetchone()
     kinds = (s or {}).get("kinds") or {}
     rows = [(f"daily", f"Утренняя сводка ({s['daily_time'].strftime('%H:%M')} МСК)", bool(s and s["daily"])),
             ("ai", "ИИ-сводка к утренней", bool(s and s["ai"])), ("alerts", "Предупреждения (ключ, сбор данных)", bool(s and s["alerts"]))]
-    rows += [(k, t, kinds.get(k) is not False) for k, t, _ in KINDS]
+    rows += [(k, t, kind_on(kinds, k)) for k, t, _ in KINDS]
     kb = {"inline_keyboard": [[{"text": ("✅ " if on else "⬜ ") + t, "callback_data": "nk:" + k}] for k, t, on in rows]}
     return "🔔 Какие уведомления присылать (нажми, чтобы включить или выключить). Время сводки — на сайте, «Настройки аккаунта».", kb
 
@@ -863,7 +876,7 @@ def handle_assistant_cb(bot: Bot, cb: dict):
     except Exception:                
         pass
     if data.startswith("nk:"):
-        from .news import KIND_KEYS
+        from .news import KIND_KEYS, kind_on
         k = data[3:]
         with db.connect() as c:
             u = c.execute("SELECT id FROM users WHERE telegram_id=%s AND is_active", (tg,)).fetchone()
@@ -872,8 +885,8 @@ def handle_assistant_cb(bot: Bot, cb: dict):
             if k in ("daily", "ai", "alerts"):
                 c.execute(f"UPDATE notify_settings SET {k} = NOT {k}, updated_at=now() WHERE user_id=%s", (u["id"],))
             elif k in KIND_KEYS:
-                c.execute("""UPDATE notify_settings SET kinds = kinds || jsonb_build_object(%s::text, NOT coalesce((kinds->>%s)::boolean, true)),
-                             updated_at=now() WHERE user_id=%s""", (k, k, u["id"]))
+                c.execute("""UPDATE notify_settings SET kinds = kinds || jsonb_build_object(%s::text, NOT coalesce((kinds->>%s)::boolean, %s)),
+                             updated_at=now() WHERE user_id=%s""", (k, k, kind_on({}, k), u["id"]))
             c.commit()
             txt, kb = _settings_kb(c, u["id"])
             msg = cb.get("message") or {}

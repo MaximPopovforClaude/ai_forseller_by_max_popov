@@ -10,10 +10,16 @@ KINDS = [
     ("price", "Изменение цены товара (любым пользователем)", "🏷 Цена товара изменилась"),
     ("ads", "Реклама: новые предложения ИИ", "📢 Реклама: новые предложения"),
     ("volume", "Объём товара для логистики (замер WB)", "📏 Изменился объём товара для логистики WB"),
+    ("stock_low", "Малый запас в днях продаж", "Малый остаток товара"),
+    ("stock_restock", "Пополнение и возвращение в наличие", "Пополнение запаса"),
     ("entry", "Точки входа: сильные просадки и рост по артикулам", "🚪 Точки входа: заметные изменения"),
 ]
 KIND_KEYS = {k for k, _, _ in KINDS}
 BATCH = 5
+
+
+def kind_on(settings, kind):
+    return (settings or {}).get(kind, kind not in ("stock_low", "stock_restock"))
 
 
 def _rub(v) -> str:
@@ -32,9 +38,22 @@ def sync_changes(c) -> int:
                         WHERE ch.id > %s ORDER BY ch.id LIMIT 5000""", (last,)).fetchall()
     n = 0
     from .exclusions import excluded
+    ignored = {}
     for x in rows:
         last = x["id"]
-        if x["kind"] != "price" or x["nm_id"] in excluded(c, x["account_id"]):                                   
+        if x["kind"] not in ("price", "stock_level"):
+            continue
+        if x["account_id"] not in ignored:
+            ignored[x["account_id"]] = excluded(c, x["account_id"])
+        if x["nm_id"] in ignored[x["account_id"]]:
+            continue
+        if x["kind"] == "stock_level":
+            old, new = x["old_value"], x["new_value"]
+            if old is not None and new is not None and new > old and (old == 0 or new - old > 5):
+                payload = dict(vc=x["vc"], title=x["title"], scheme=x["field"], old=old, new=new)
+                n += c.execute("""INSERT INTO news_events(account_id,kind,nm_id,created_at,data,ref)
+                          VALUES (%s,'stock_restock',%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                          (x["account_id"], x["nm_id"], x["detected_at"], json.dumps(payload), f"card_changes:{x['id']}")).rowcount
             continue
         o, w = x["old_value"] or {}, x["new_value"] or {}
         if not o.get("final") or not w.get("final") or o["final"] == w["final"]:
@@ -116,6 +135,12 @@ def _info(x: dict | None, price: float | None, what: str) -> str:
 def line(kind: str, d: dict, nm, x: dict | None = None) -> str:
     """Строка события (HTML для Telegram; на сайте — тот же текст без тегов). x — категория и МРЦ товара (mrc_list.lookup)."""
     name = html.escape(str(d.get("vc") or nm))
+    if kind == "stock_restock":
+        from .product_observations import stock_label
+        return f"<code>{name}</code> · " + html.escape(stock_label(d["scheme"], d["old"], d["new"]))
+    if kind == "stock_low":
+        return (f"<code>{name}</code> · {html.escape(d['scheme'])}, осталось {d['qty']} шт. "
+                f"При продажах {d['speed']:.2f} шт./день за последние 14 дней запаса на {d['days']:.1f} дн.")
     if kind == "price":
         o, w = float(d["old"]), float(d["new"])
         pct = (w - o) / o * 100 if o else 0
@@ -177,8 +202,10 @@ def line(kind: str, d: dict, nm, x: dict | None = None) -> str:
     return f"<code>{name}</code>: {html.escape(json.dumps(d, ensure_ascii=False))[:200]}"
 
 
-def feed(c, shop: int, kind: str | None = None, nm: int | None = None, before: int | None = None, limit: int = 100) -> dict:
+def feed(c, shop: int, kind: str | None = None, nm: int | None = None, before: int | None = None, limit: int = 100, stock_days: int = 7) -> dict:
     w, p = ["account_id=%(a)s"], {"a": shop, "l": limit}
+    w.append("(kind <> 'stock_low' OR (data->>'threshold')::int=%(sd)s)")
+    p["sd"] = stock_days
     if kind:
         w.append("kind=%(k)s"); p["k"] = kind
     if nm:
@@ -203,7 +230,7 @@ def send_pending(c) -> int:
     groups: dict = {}
     for e in ev:
         groups.setdefault((e["account_id"], e["kind"]), []).append(e)
-    subs = c.execute("""SELECT s.user_id, s.chat_id, s.kinds, s.muted_shops FROM notify_settings s JOIN users u ON u.id=s.user_id
+    subs = c.execute("""SELECT s.user_id, s.chat_id, s.kinds, s.muted_shops, s.notes, s.stock_days FROM notify_settings s JOIN users u ON u.id=s.user_id
                         WHERE s.chat_id IS NOT NULL AND u.is_active""").fetchall()
     head = {k: h for k, _, h in KINDS}
     from .mrc_list import lookup
@@ -213,14 +240,21 @@ def send_pending(c) -> int:
         u = c.execute("SELECT * FROM users WHERE id=%s", (s["user_id"],)).fetchone()
         shops = {x["id"]: x for x in auth.shops_for(c, u)}
         for (acc, kind), items in groups.items():
-            if acc not in shops or acc in (s["muted_shops"] or []) or (s["kinds"] or {}).get(kind) is False:
+            if acc not in shops or acc in (s["muted_shops"] or []) or not kind_on(s["kinds"], kind):
                 continue
+            if kind == "stock_low":
+                items = [e for e in items if e["data"]["threshold"] == s["stock_days"]]
+                if not items:
+                    continue
             sh = shops[acc]
             txt = (f"<b>{head.get(kind, kind)} — {html.escape(sh['title'] or sh['name'])}</b>\n\n" +
                    "\n\n".join(line(kind, e["data"], e["nm_id"], xs.get((acc, e["nm_id"]))) for e in items[:BATCH]) +
                    (f"\n\n… и ещё {len(items) - BATCH} товаров" if len(items) > BATCH else "") + "\n\nВсё — в «Ленте новостей» на сайте.")
+            note = (s["notes"] or {}).get(kind, "").strip()
+            if note:
+                txt += "\n\n" + html.escape(note)
             try:
-                if notify(c, s["user_id"], s["chat_id"], txt):
+                if notify(c, s["user_id"], s["chat_id"], txt, shop=acc, kind=kind):
                     sent += 1
             except Exception:                                                            
                 pass

@@ -9,7 +9,7 @@ from datetime import timedelta
 
 from .config import DATA, today_msk
 
-SLOTS = 7
+SLOTS = 15
 SAME = 6
 ROOT = DATA / "photos"
 
@@ -58,7 +58,7 @@ def _store(c, blob: bytes) -> dict:
 
 
 def _snapshot(c, nm: int, source: str) -> dict:
-    """Слепок 7 фото. Возвращает {"snap_id", "changed", "event"}. Если ничего не поменялось — новый слепок не пишем."""
+    """Слепок до 15 фото. Возвращает {"snap_id", "changed", "event"}. Если ничего не поменялось — новый слепок не пишем."""
     last = c.execute("SELECT * FROM photo_snaps WHERE nm_id=%s AND jsonb_array_length(slots)>0 ORDER BY taken_at DESC LIMIT 1", (nm,)).fetchone()
     prev = {s["i"]: s for s in (last["slots"] if last else [])}
     slots = []
@@ -88,14 +88,19 @@ def _snapshot(c, nm: int, source: str) -> dict:
         b = _store(c, blob)
         slots.append({"i": i, "etag": etag, "hash": b["hash"], "phash": b["phash"]})
     sig = ",".join(s["hash"][:16] for s in slots)
-    if last and last["sig"] == sig:
+    old = last["slots"] if last else []
+    previous_limit = last.get("observed_limit", 7) if last else SLOTS
+    widened = len(old) == previous_limit and previous_limit < SLOTS
+    if last and last["sig"] == sig and not widened:
         c.commit()
         return {"snap_id": last["id"], "changed": False}
-    sid = c.execute("INSERT INTO photo_snaps(nm_id,source,slots,sig) VALUES (%s,%s,%s,%s) RETURNING id",
-                    (nm, source, json.dumps(slots), sig)).fetchone()["id"]
-    ev = None
-    if last and last["slots"]:
-        ev = diff(last["slots"], slots)
+    comparable = slots[:previous_limit] if widened else slots
+    ev = diff(old, comparable) if old else None
+    coverage_parent = last["id"] if widened and not ev["summary"] else None
+    sid = c.execute("""INSERT INTO photo_snaps(nm_id,source,slots,sig,observed_limit,coverage_parent)
+                       VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (nm, source, json.dumps(slots), sig, SLOTS, coverage_parent)).fetchone()["id"]
+    if ev:
         if ev["summary"]:
             c.execute("INSERT INTO photo_events(nm_id,snap_id,prev_id,day,summary,detail) VALUES (%s,%s,%s,%s,%s,%s)",
                       (nm, sid, last["id"], today_msk(), ev["summary"], json.dumps(ev, ensure_ascii=False)))

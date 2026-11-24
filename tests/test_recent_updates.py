@@ -66,7 +66,7 @@ class ExistingInstallation(unittest.TestCase):
             current = ROOT/'stometric/migrations'
             for source in current.glob('*.sql'):
                 n = int(source.name.split('_')[0])
-                if n <= 127 or n == 900:
+                if n <= 158 or n == 900:
                     (old/source.name).write_bytes(source.read_bytes())
             with patch.object(db, 'connect', return_value=c), patch.object(db, 'MIGRATIONS', old):
                 db.migrate()
@@ -75,16 +75,16 @@ class ExistingInstallation(unittest.TestCase):
                 INSERT INTO users(id,email,password_hash,is_superadmin) VALUES(72,'owner@example.invalid','synthetic-only-hash',true);
                 INSERT INTO memberships(user_id,workspace_id,role,shop_ids) VALUES(72,71,'owner',ARRAY[73]);
                 INSERT INTO accounts(id,name,workspace_id) VALUES(73,'synthetic-existing-shop',71);
-                INSERT INTO app_settings(key,value) VALUES('personal_ai','{"enabled":false,"owner_user_id":72,"workspace_id":71,"shop_ids":[73]}');
+                INSERT INTO app_settings(key,value) VALUES('personal_owner_ai','{"enabled":false,"owner_user_id":72,"workspace_id":71,"shop_ids":[73]}');
                 INSERT INTO workspace_secrets(workspace_id,kind,enc,added_by) VALUES(71,'claude','synthetic-only-ciphertext',72);
             """)
             tables = ('users','workspaces','memberships','accounts','app_settings','workspace_secrets')
             before = {t:c.execute('SELECT * FROM '+t).fetchall() for t in tables}
             with patch.object(db, 'connect', return_value=c), patch.object(db, 'MIGRATIONS', current):
                 applied = db.migrate()
-                self.assertIn('139_jam_deep.sql', applied)
-                self.assertIn('153_company_balance.sql', applied)
-                self.assertIn('157_platform_batch.sql', applied)
+                self.assertIn('162_wb_repricer.sql', applied)
+                self.assertIn('178_plan_versions.sql', applied)
+                self.assertIn('179_visual_inputs.sql', applied)
                 self.assertNotIn('900_selfhost_personal_ai.sql', applied)
                 self.assertEqual(db.migrate(), [])
             self.assertEqual({t:c.execute('SELECT * FROM '+t).fetchall() for t in tables}, before)

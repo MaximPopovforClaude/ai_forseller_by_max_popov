@@ -122,6 +122,8 @@ class BlockIn(BaseModel):
 def actions_block(shop_id: int, block: str, body: BlockIn, u=Depends(current_user), c=Depends(conn)):
     from . import assistant
     s = _shop(c, u, shop_id, "admin")
+    if block == "prices" and u.get("_mcp"):
+        raise HTTPException(403, "Режим репрайсера меняет администратор на сайте")
     b = actions.BLOCKS.get(block)
     if not b or b.get("soon"):
         raise HTTPException(404, "Блок пока недоступен")

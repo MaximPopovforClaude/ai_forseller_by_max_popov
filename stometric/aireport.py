@@ -7,6 +7,7 @@
 
 import json
 import subprocess
+from urllib.error import URLError
 from datetime import timedelta
 
 from .config import today_msk
@@ -160,16 +161,17 @@ def build_ozon(c, shop: int, key: str, weekly: bool) -> dict:
         packs.update({"money": aipack_oz.money_leaks(c, shop, data), "cabinet": _week_pack(cab), "search": aipack_oz.search_pack(c, shop, data)})
     day = today_msk() - timedelta(days=1)
     done = []
+    errors = {}
     for sec, pack in packs.items():
         try:
             body = write(key, sec, pack, ozon=True)
         except Exception as e:                
             _raise_uncertain(e)
-            done.append(f"{sec}: ошибка {str(e)[:80]}")
+            errors[sec] = "model_failed"
             continue
         _save(c, shop, day, sec, SECTIONS_OZ[sec][0], body, key, pack)
         done.append(sec)
-    return {"day": str(day), "sections": done}
+    return {"day": str(day), "sections": done, "section_errors": errors}
 
 
 def is_building(c, shop: int) -> bool:
@@ -192,12 +194,44 @@ def expected_sections(c, shop: int) -> list[str]:
     return ["day", "money", "cabinet"] + (["competitors", "niche"] if market.shop_token(c, shop) else [])
 
 
+SECTION_ERRORS = {
+    "wildbox_access", "wildbox_limit", "wildbox_network", "wildbox_response",
+    "market_data_error", "market_format", "model_failed", "unknown",
+}
+
+
+def market_error(error):
+    from .market import WildboxHTTPError, WildboxError
+    if isinstance(error, WildboxHTTPError):
+        if error.status in (401, 403):
+            return "wildbox_access"
+        if error.status == 429:
+            return "wildbox_limit"
+        return "wildbox_response"
+    if isinstance(error, (TimeoutError, ConnectionError, URLError)):
+        return "wildbox_network"
+    if isinstance(error, (WildboxError, json.JSONDecodeError)):
+        return "wildbox_response"
+    if isinstance(error, (KeyError, TypeError, AttributeError, ValueError)):
+        return "market_format"
+    return "market_data_error"
+
+
+def section_errors(result, missing):
+    errors = result.get('section_errors')
+    errors = errors if isinstance(errors, dict) else {}
+    return {sec: errors[sec] if isinstance(errors.get(sec), str) and errors[sec] in SECTION_ERRORS else 'unknown'
+            for sec in missing if isinstance(sec, str) and (sec in SECTIONS or sec in SECTIONS_OZ)}
+
+
 def build_status(c, shop: int) -> dict:
     expected = expected_sections(c, shop)
     building = is_building(c, shop)
-    previous = c.execute('SELECT id,status,error FROM ai_report_runs WHERE account_id=%s ORDER BY id DESC LIMIT 1',
+    previous = c.execute('SELECT id,status,error,result FROM ai_report_runs WHERE account_id=%s ORDER BY id DESC LIMIT 1',
                          (shop,)).fetchone()
+    outcome = (previous.get('result') or {}) if previous and previous['status'] in ('partial', 'error') else {}
     return {"building": building, "expected_sections": expected,
+            'section_errors': section_errors(outcome, outcome.get('missing_sections') or []),
             'report_run_id': previous['id'] if previous else None,
             'run_status': previous['status'] if previous else None,
             'review_required': bool(previous and (_needs_review(previous) or
@@ -310,6 +344,7 @@ def build(c, shop: int, weekly: bool | None = None, *, request_key: str | None =
                                                                                 
         safe_result = {'day': result.get('day'), 'sections': sorted(saved),
                        'missing_sections': [s for s in expected if s not in saved],
+                       'section_errors': section_errors(result, [s for s in expected if s not in saved]),
                        'saved_sections': [{k: str(r[k]) for k in ('section', 'day', 'created_at')} for r in stored],
                        'source_coverage': source_state}
         c.execute('''UPDATE ai_report_runs SET status=%s,finished_at=now(),result=%s::jsonb,error=%s WHERE id=%s''',
@@ -350,14 +385,17 @@ def _build(c, shop: int, weekly: bool | None = None) -> dict:
     packs = {"day": _day_pack(cab)}
     if weekly:
         packs.update({"money": aipack.money_leaks(c, shop), "cabinet": _week_pack(cab)})
+    errors = {}
     wb = market.shop_token(c, shop) if weekly else None
     if wb:
         try:
             m = aipack.market_pack(c, wb, shop)
             packs["competitors"] = packs["niche"] = m
         except Exception as e:                
+            if isinstance(e, MemoryError):
+                raise
             c.rollback()
-            packs["competitors_error"] = str(e)[:200]
+            errors["competitors"] = errors["niche"] = market_error(e)
     day = today_msk() - timedelta(days=1)
     done = []
     for sec in ("day", "money", "cabinet", "competitors", "niche"):
@@ -367,8 +405,8 @@ def _build(c, shop: int, weekly: bool | None = None) -> dict:
             body = write(key, sec, packs[sec])
         except Exception as e:                
             _raise_uncertain(e)
-            done.append(f"{sec}: ошибка {str(e)[:80]}")
+            errors[sec] = "model_failed"
             continue
         _save(c, shop, day, sec, SECTIONS[sec][0], body, key, packs[sec])
         done.append(sec)
-    return {"day": str(day), "sections": done}
+    return {"day": str(day), "sections": done, "section_errors": errors}

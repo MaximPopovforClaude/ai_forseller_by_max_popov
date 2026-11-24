@@ -13,6 +13,7 @@ const http={get:async url=>{gets.push(url);if(url.includes('/manager/charts'))re
   orders:{'2026-11-15':1},price_spp_days:{'2026-11-15':80},ads:{'2026-11-15':{all:10,ark:2,prk:8,search:7,rec:3,osum:100}},
   actions:{'2026-11-15':[{id:'d'+a.nm_id,kind:'auto:promo_day',auto:true,value:'В акции: Учебная'},
    {id:'e'+a.nm_id,kind:'auto:entry',auto:true,value:'Точка входа: Учебная'},
+   {id:'kw'+a.nm_id,kind:'auto:ad_kw_bid',auto:true,value:'Бид тест',keyword:{candidate:true,frequency:1000,views:null}},
    {id:'t'+a.nm_id,kind:'auto:ad_status',auto:true,value:'Реклама',detected_at:'2026-11-15T09:15:00Z'}]}}))};}};
 function compile(source,imports={}){const mod={exports:{}};new Function('require','module','exports',ts.transpileModule(source,
  {compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(n=>{
@@ -43,6 +44,12 @@ async function click(n){assert.ok(n);await act(()=>props(n).onClick())}
 async function render(staffOnly=null){await act(()=>root.render(h(Screen,{staffOnly})));await tick();}
 (async()=>{try{
  await render();assert.equal(tabs.length,1);assert.equal(gets.filter(x=>x.includes('/manager/board')).length,1);
+ const countKey=()=>nodes().filter(n=>n.tagName==='SPAN' && props(n).className==='chip auto' && n.textContent.includes('Бид тест')).length;
+ assert.equal(countKey(),50);await click(button('Скрыть основные изменения РК'));assert.equal(countKey(),0);
+ await click(button('Показать глубокие изменения РК'));assert.equal(countKey(),50);
+ await click(button('Показать основные изменения РК'));assert.equal(countKey(),50);
+ await click(button('Скрыть глубокие изменения РК'));assert.equal(countKey(),50);
+ assert.equal(gets.filter(x=>x.includes('/manager/board')).length,1);
  assert.equal(visible().length,50,'large catalogs have bounded mounted rows');assert.equal(visible()[0],'DEMO-101');
  assert.ok(!box.textContent.includes('Итог дня'));assert.ok(!box.textContent.includes('без времени события'));
  for(const chip of nodes().filter(n=>props(n).className==='chip auto'&&/Учебная/.test(n.textContent))){

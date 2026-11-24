@@ -63,4 +63,6 @@ def due(c, account_id: int) -> list[str]:
             continue
         if last is None or now - last >= timedelta(minutes=mins) - timedelta(minutes=2):
             out.append(name)
+    if c.execute("SELECT 1 FROM repricer_campaigns WHERE account_id=%s",(account_id,)).fetchone():
+        out.append("repricer")
     return out

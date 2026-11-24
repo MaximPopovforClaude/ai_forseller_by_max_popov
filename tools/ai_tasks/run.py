@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import stometric.web              
-from stometric import ai_tasks
+from stometric import ai_tasks, task_stop
 from stometric.config import today_msk
 from stometric.db import connect
 
@@ -111,11 +111,19 @@ def claim_run(c, s, day, now, *, force=False, retry_interrupted=False):
     platform = ai_tasks.marketplace(c, s)
     entry_now = report_present(c, s, y) if platform == "wb" else False
     attempt = ai_tasks.latest_attempt(c, s)
-    if ai_tasks.retry_needs_review(attempt) and not retry_interrupted:
+    new_day = task_stop.independent_day(c, s, attempt, day)
+    recovery_sources = None
+    if new_day:
+        from stometric.kit_analytics import source_coverage
+        recovery_sources = source_coverage(c, s, platform, y)
+        if not recovery_sources.get('ready'):
+            c.commit()
+            return None
+    if ai_tasks.retry_needs_review(attempt) and not retry_interrupted and not new_day:
         log(s, "прерванный разбор требует выяснения причины и явного разрешения; автоматический повтор отключён")
         c.commit()
         return None
-    if attempt and attempt["status"] == "running" and (not last or last["id"] != attempt["id"]):
+    if attempt and attempt["status"] == "running" and (not last or last["id"] != attempt["id"]) and not new_day:
         log(s, "есть незавершённый разбор; перед новым запуском проверьте причину остановки")
         c.commit()
         return None
@@ -159,16 +167,20 @@ def claim_run(c, s, day, now, *, force=False, retry_interrupted=False):
     if not why:
         c.commit()
         return None
+    if new_day:
+        task_stop.close_stopped(c, attempt)
     if last and last["status"] == "requested":
         claimed = c.execute("UPDATE ai_task_runs SET status='running', started_at=now() WHERE id=%s AND status='requested' RETURNING id", (last['id'],)).fetchone()
         if not claimed:
             c.commit()
             return None
         rid = claimed['id']
-        c.commit()
     else:
         rid = c.execute("INSERT INTO ai_task_runs(account_id, day) VALUES (%s, %s) RETURNING id", (s, day)).fetchone()["id"]
-        c.commit()
+    if recovery_sources:
+        c.execute("UPDATE ai_task_runs SET data_coverage=%s::jsonb WHERE id=%s",
+                  (json.dumps(recovery_sources, default=str, ensure_ascii=False), rid))
+    c.commit()
     return rid, why
 
 
@@ -202,7 +214,7 @@ def main():
         if claim is None:
             continue
         rid, why = claim
-        log(s, "разбор:", why)
+        log(s, "разбор:", why, f"#{rid}")
         try:
             build(c, s, rid, day)
         except Exception as e:                

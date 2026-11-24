@@ -1,6 +1,6 @@
 export type Kind = { key: string; title: string; color: string; unit?: string };
 export type Act = { id: number | string; kind: string; value: string | null; note?: string | null; who?: string; user_id?: number; auto?: boolean; color?: string | null;
-  created_at?: string | null; detected_at?: string | null; wb_updated_at?: string | null };
+  keyword?: {candidate:boolean; frequency:number|null; views:number|null}; created_at?: string | null; detected_at?: string | null; wb_updated_at?: string | null };
 export type AdMetric = { campaigns: number; spent: number | null; campaign_spent: number | null; budget: number | null; daily_limit: number | null;
   usage_limit: number | null; usage_balance: number | null; bids: Record<string, number | null>; partial: string[]; observed_at: string[];
   budget_at?: string[]; limit_at?: string[]; classification_estimated?: boolean;
@@ -14,7 +14,13 @@ export const num = (v: number | null) => (v == null ? "" : nf.format(v));
 export const DRR: [string, string, string][] = [["all", "общий", "ДРР"], ["ark", "АРК", "АРК"], ["prk", "ПРК", "ПРК"], ["search", "поиск", "Поиск"], ["rec", "рекомендации", "Реком."]];
 const DEEP_ADS = new Set(["auto:ad_kw_bid", "auto:ad_kw_minus", "auto:ad_kw_status", "auto:ad_setting",
   "auto:ad_product", "auto:ad_budget", "auto:ad_limit", "auto:ad_command", "auto:ad_config"]);
-export const visibleAct = (a: Act, deep: boolean) => deep || !DEEP_ADS.has(a.kind);
+export type KeywordFilter = {on: boolean; frequency: number; views: number};
+export function visibleAct(a: Act, deep: boolean, main?: KeywordFilter) {
+  if (deep || !DEEP_ADS.has(a.kind)) return true;
+  const k = a.keyword;
+  return !!(main?.on && k?.candidate && ((k.frequency != null && k.frequency >= main.frequency)
+    || (k.views != null && k.views >= main.views)));
+}
 export const PRICE_NOTE = "Средняя цена с СПП в заказах статистики WB за день, как на графике РНП. Без заказов или данных — прочерк. Сегодня — неполный день.";
 export const AD_GROUPS = [["all", "Вся реклама"], ["cpm", "CPM"], ["cpc", "CPC"], ["search", "Поиск"], ["rest", "Вне поиска · оценка"], ["prk", "ПРК"], ["unknown", "Тип оплаты неизвестен"]];
 export const AD_CLASS_NOTE = "CPM/CPC — способ оплаты. «Вне поиска» — оценка по разнице расходов, а не подтверждённое место показа. Разбивки по оплате и месту не складываются между собой.";
@@ -117,18 +123,19 @@ export function chip(a: Act, kinds: Record<string, Kind>, day?: string) {
 export type DayRow = {
   orders_source?: string; mp?: string;
   orders: Record<string, number>; actions: Record<string, Act[]>;
+  spp_days?: Record<string, number | null>;
   price_spp_days?: Record<string, number | null>;
   ad_metrics?: Record<string, Record<string, AdMetric>>;
   ads?: Record<string, { all: number; ark: number; prk: number; search: number; rec: number; osum: number | null }>;
 };
-export function ActionDayContent({row: r, day: d, kinds, drr, deepAds, dayPrices, adStats, adGroups, adBasis}: {
-  row: DayRow; day: string; kinds: Record<string, Kind>; drr: string[]; deepAds: boolean;
-  dayPrices: boolean; adStats: boolean; adGroups: string[]; adBasis: "limit" | "balance";
+export function ActionDayContent({row: r, day: d, kinds, drr, deepAds, mainAds, dayPrices, daySpp, adStats, adGroups, adBasis}: {
+  row: DayRow; day: string; kinds: Record<string, Kind>; drr: string[]; deepAds: boolean; mainAds?: KeywordFilter;
+  daySpp?: boolean; dayPrices: boolean; adStats: boolean; adGroups: string[]; adBasis: "limit" | "balance";
 }) {
   const o = r.orders[d] ?? (r.orders_source === "wb_funnel" ? null : 0);
   const prevDay = new Date(new Date(d).getTime() - 864e5).toISOString().slice(0, 10);
   const p = r.orders[prevDay];
-  const acts = (r.actions[d] || []).filter(a => visibleAct(a, deepAds));
+  const acts = (r.actions[d] || []).filter(a => visibleAct(a, deepAds, mainAds));
   const price = r.price_spp_days?.[d];
   return <>
     <div title={r.orders_source === "wb_funnel" ? "Заказы по воронке WB; прочерк — нет данных полного дня" : undefined}
@@ -136,6 +143,7 @@ export function ActionDayContent({row: r, day: d, kinds, drr, deepAds, dayPrices
     {drr.length > 0 && r.ads?.[d] && <div className="hint" style={{ fontSize: 11, lineHeight: 1.25, whiteSpace: "nowrap" }}>
       {DRR.filter(([k]) => drr.includes(k)).map(([k, , short]) => { const a = r.ads![d], v = a[k as "all"];
         return v ? <div key={k}>{short} {a.osum ? nf1.format(v / a.osum * 100) + "%" : nf.format(v) + " ₽"}</div> : null; })}</div>}
+    {daySpp && r.mp === "wb" && <div className="hint action-day-price" title="Скидка по сумме заказов артикула до и после СПП за этот день">СПП: {r.spp_days?.[d] == null ? "—" : nf1.format(r.spp_days[d]!) + " %"}</div>}
     {dayPrices && r.mp === "wb" && <div className="hint action-day-price" title={PRICE_NOTE}>
       Цена с СПП: {price == null ? "—" : num(price) + " ₽"}</div>}
     {adStats && r.mp === "wb" && <AdStats data={r.ad_metrics?.[d]} groups={adGroups} basis={adBasis} />}

@@ -8,8 +8,8 @@ import re
 from urllib.parse import urlsplit
 import zipfile
 
-VERSION = '0.2.9'
-FILES = ('manifest.json','bg.js','popup.js','popup.html','seller.js','wb.js','panel.css','brand.svg','README.md')
+VERSION = '0.2.12'
+FILES = ('manifest.json','bg.js','popup.js','popup.html','seller.js','review_points.js','wb.js','panel.css','brand.svg','README.md')
 
 
 class ExtensionConfigError(ValueError):

@@ -30,7 +30,7 @@ BLOCKS = {
     "platform:reviews": ("Отзывы и вопросы: черновики ответов, правила, рекомендации",
                          [_SHOP + r"(reviews|questions)/(\d+/draft|answers/\d+/comment|rules)$", _SHOP + r"reco/\d+(/build)?$"]),
     "platform:ads": ("Реклама: обновить предложения", [_SHOP + r"ads/refresh$"]),
-    "platform:plugin": ("Плагин Chrome: отчёты из кабинета WB (точки входа), запись запросов кабинета", [r"^/api/plugin/(trace|entry/\d+)$"]),
+    "platform:plugin": ("Плагин Chrome: отчёты из кабинета WB (точки входа), запись запросов кабинета", [r"^/api/plugin/(trace|review_points|entry/\d+)$"]),
     "market:reviews": ("Отправлять ответы на отзывы и вопросы", [_SHOP + r"(reviews|questions)/\d+/send$"]),
     "market:cards": ("Применять правки карточек в WB (тексты, фото, цена), откат, согласование SEO",
                      [_SHOP + r"cards/(\d+/apply|rollback/\d+)$", _SHOP + r"seo_review/\d+/approve$"]),
@@ -69,10 +69,12 @@ def allowed_blocks(g: dict) -> set[str]:
 
 def check(g: dict, method: str, path: str, body: dict | None) -> None:
     """Можно ли подключению g этот запрос к API платформы. Нельзя — Denied с причиной (её видит нейросеть)."""
+    if g.get("kind") == "wildbox_kit":
+        raise Denied("это подключение действует только для инструментов Wildbox по MCP")
     if g.get("kind") == "plugin":
                                                                             
         read = method in ("GET", "HEAD") and re.fullmatch(r"/api/plugin/(me|entry_days|download|card/\d+)", path)
-        write = method == "POST" and re.fullmatch(r"/api/plugin/(trace|entry/\d+)", path)
+        write = method == "POST" and re.fullmatch(r"/api/plugin/(trace|review_points|entry/\d+)", path)
         if not (read or write):
             raise Denied("код плагина действует только для функций плагина Chrome")
     if any(re.search(p, path) for p in CLOSED):

@@ -95,6 +95,7 @@ class Sql(unittest.TestCase):
             self.assertEqual(set(chosen),{100});self.assertEqual(chosen[100],all_days[100])
             row=chosen[100];self.assertEqual(row['orders'],{str(DAY):5})
             self.assertEqual(row['price_spp_days'],{str(DAY):100})
+            self.assertEqual(row['spp_days'],{str(DAY):80})
             self.assertEqual(row['ads'][str(DAY)],{'all':20,'ark':0,'prk':20,'search':20,'rec':0,'osum':1000})
             self.assertEqual(row['ad_metrics'][str(DAY)]['all']['spent'],20)
             self.assertEqual(set(row['actions']),{str(DAY)});self.assertEqual(len(row['actions'][str(DAY)]),4)
@@ -104,7 +105,7 @@ class Sql(unittest.TestCase):
                 self.assertEqual(response['days'],[str(DAY)]);self.assertEqual(response['rows'][0]['orders'],row['orders'])
                 with self.assertRaises(HTTPException):api.day_cells(9,100,DAY,DAY,u={'id':99},c=c)
             empty=manager.day_cells(c,7,DAY+timedelta(days=2),DAY+timedelta(days=2),nms=[100],ads=True,prices=True,ad_metrics=True)[100]
-            self.assertEqual(empty,{'orders':{},'actions':{},'price_spp_days':{},'ads':{},'ad_metrics':{}})
+            self.assertEqual(empty,{'orders':{},'actions':{},'price_spp_days':{},'spp_days':{},'ads':{},'ad_metrics':{}})
 
 
 if __name__ == '__main__': unittest.main()

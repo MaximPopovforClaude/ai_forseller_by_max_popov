@@ -42,7 +42,7 @@ export function PluginBox({ wsId, wsName }: { wsId: number; wsName: string }) {
       </ol>
       <button disabled={downloading} onClick={download}>{downloading ? "Готовлю архив…" : "⬇ Скачать плагин"}</button>{" "}
       <button disabled={busy} onClick={get}>🔑 Получить код</button>
-      <div className="hint">После обновления замените файлы в прежней папке расширения, перезагрузите его в Chrome и обновите вкладки WB. Версия 0.2.9; код нужно ввести заново.</div>
+      <div className="hint">После обновления замените файлы в прежней папке расширения, перезагрузите его в Chrome и обновите вкладки WB. Версия 0.2.12; код нужно ввести заново.</div>
       {tok && <div style={{ marginTop: 8 }}>
         <div className="hint">Код показывается один раз — скопируйте и вставьте в плагин. Никому не пересылайте.</div>
         <code style={{ wordBreak: "break-all", cursor: "pointer" }} onClick={(e) => copyCell(tok, e.nativeEvent)}>{tok}</code>

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 
 def _pull(ctx, path, table, cols_fn):
-    snap = datetime.now(timezone.utc).replace(microsecond=0)
+    snap = datetime.now(timezone.utc)
     offset, n = 0, 0
     while True:
         data = ctx.wb.call("analytics", path, "POST", body={"limit": 250000, "offset": offset})
@@ -22,8 +22,8 @@ def _pull(ctx, path, table, cols_fn):
             break
         offset += 250000
     source = {'stocks_wb_snap':'stocks_wb','stocks_seller_snap':'stocks_seller'}[table]
-    ctx.c.execute('INSERT INTO balance_stock_runs(account_id,source,snap_at,row_count) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',
-                  (ctx.acc['id'],source,snap,n))
+    from ..product_observations import finish_stocks
+    finish_stocks(ctx.c, ctx.acc['id'], source, snap, n)
     ctx.c.commit()
     return {"rows": n, "snap_at": snap.isoformat()}
 

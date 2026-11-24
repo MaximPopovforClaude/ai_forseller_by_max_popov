@@ -1,42 +1,51 @@
 """Self-hosted application component."""
 
 import hashlib
-
 import json
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
-from . import config, db
+from . import db
 from .config import today_msk
+from .wildbox_mcp import CatalogMismatch, Client as _Client, GAP_S, WildboxError, WildboxHTTPError
 
-URL = "https://wildbox.ru/mcp"
-GAP_S = 10.5
+ALLOW_LEGACY_KEY = False
 LOCK = 7720190
 FIELDS = ("proceeds,orders,price,old_price,discount,quantity,rating,reviews,reviews_diff,lost_proceeds,in_stock_percent,"
           "wh_avg_position,count_keywords,sales_percent,promos")
 SNAP_FIELDS = "proceeds,orders,price,old_price,discount,quantity,rating,reviews,promos"
 
 
-class WildboxError(RuntimeError):
-    pass
-
-
-NO_KEY = "Wildbox не подключён к кабинету: «Настройки аккаунта» → «Wildbox» → вставьте свой ключ Wildbox."
+NO_KEY = "Wildbox не подключён к кабинету: «Настройки аккаунта» → «Wildbox» → укажите API-ключ и персональную ссылку MCP v2."
 
 
 def ws_token(c, ws_id: int) -> str | None:
     from . import vault
-    r = c.execute("SELECT enc FROM workspace_secrets WHERE workspace_id=%s AND kind='wildbox'", (ws_id,)).fetchone()
-    return vault.decrypt(bytes(r["enc"])) if r else None
+                                                                               
+    r = c.execute("""SELECT coalesce(link.enc, CASE WHEN %s THEN api.enc END) enc FROM workspace_secrets api
+                     LEFT JOIN workspace_secrets link ON link.workspace_id=api.workspace_id AND link.kind='wildbox_mcp'
+                     WHERE api.workspace_id=%s AND api.kind='wildbox'""", (ALLOW_LEGACY_KEY, ws_id)).fetchone()
+    return vault.decrypt(bytes(r["enc"])) if r and r["enc"] is not None else None
 
 
 def shop_token(c, shop: int) -> str | None:
     r = c.execute("SELECT workspace_id FROM accounts WHERE id=%s", (shop,)).fetchone()
     return ws_token(c, r["workspace_id"]) if r and r["workspace_id"] else None
+
+
+def assistant_token(c, shop: int) -> str | None:
+    """The assistant supports native reports even when scheduled tables need the older contract."""
+    from . import vault
+    row = c.execute("""SELECT a.workspace_id, s.enc FROM accounts a
+                       LEFT JOIN workspace_secrets s ON s.workspace_id=a.workspace_id AND s.kind='wildbox_assistant_mcp'
+                       WHERE a.id=%s""", (shop,)).fetchone()
+    if not row:
+        return None
+    if row["enc"] is None:
+        return ws_token(c, row["workspace_id"])
+    return vault.decrypt(bytes(row["enc"]))
 
 
 def _tid(tok: str) -> str:
@@ -47,55 +56,16 @@ def check_token(tok: str) -> str | None:
     """Проверка ключа без траты лимита: рукопожатие и список инструментов. None — ок, иначе текст ошибки."""
     try:
         cl = _Client(tok)
-        tools = cl._rpc("tools/list", {}).get("result", {}).get("tools") or []
-        if not any(t.get("name") == "get_external_analytics" for t in tools):
-            return "Ключ принят, но рыночная аналитика Wildbox этому тарифу недоступна"
+        cl.analytics_tool()
         return None
+    except WildboxHTTPError as e:
+        if e.status in (401, 403):
+            return "Wildbox отклонил доступ. Проверьте ссылку MCP v2 и доступ к MCP в тарифе"
+        return str(e)
+    except CatalogMismatch:
+        raise
     except WildboxError as e:
-        return "Wildbox не принял ключ" + (" (неверный ключ)" if "401" in str(e) or "403" in str(e) else f": {e}")
-    except Exception as e:                
-        return f"Wildbox не ответил: {str(e)[:120]}"
-
-
-class _Client:
-    def __init__(self, tok: str):
-        self.h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "X-Wildbox-Token": tok}
-        self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ai-stometric", "version": "1.0"}})
-        self._rpc("notifications/initialized", {}, notify=True)
-
-    def _rpc(self, method, params, notify=False):
-        body = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not notify:
-            body["id"] = 1
-        req = urllib.request.Request(URL, data=json.dumps(body).encode(), headers=self.h, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                sid = r.headers.get("Mcp-Session-Id")
-                if sid:
-                    self.h["Mcp-Session-Id"] = sid
-                raw = r.read()
-        except urllib.error.HTTPError as e:
-            raise WildboxError(f"Wildbox HTTP {e.code}") from None
-        if notify:
-            return {}
-        chunks = [ln[6:] for ln in raw.decode("utf-8").split("\n") if ln.startswith("data: ")]
-        return json.loads("\n".join(chunks)) if chunks else (json.loads(raw) if raw.strip() else {})
-
-    def call(self, tool: str, **args):
-        import re
-        for attempt in range(3):
-            resp = self._rpc("tools/call", {"name": tool, "arguments": args})
-            if "error" in resp:
-                raise WildboxError(resp["error"].get("message", "ошибка Wildbox"))
-            res = resp.get("result", {})
-            text = (res.get("content") or [{}])[0].get("text", "")
-            if not res.get("isError"):
-                return json.loads(text) if text else None
-            m = re.search(r"Retry after (\d+)", text) or re.search(r"available in (\d+) seconds", text)
-            if m and attempt < 2:
-                time.sleep(int(m.group(1)) + 1)
-                continue
-            raise WildboxError(text[:300])
+        return str(e)
 
 
 def _call(tok: str, tool: str, **args):
@@ -110,7 +80,10 @@ def _call(tok: str, tool: str, **args):
             if wait > 0:
                 time.sleep(wait)
             try:
-                return _Client(tok).call(tool, **args)
+                client = _Client(tok)
+                if tool=="product_report":
+                    return client.product_report(args)
+                return client.call(tool, **args)
             finally:
                 c.execute("INSERT INTO app_settings(key,value) VALUES (%s,%s) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
                           ("wildbox_last:" + tid, json.dumps(time.time())))
@@ -127,8 +100,18 @@ def _bg_fetch(tok, params, fields, ttl_h, max_rows, key):
     try:
         with db.connect() as c:
             products(c, tok, params, fields, ttl_h, max_rows)
-    except Exception:                                                        
-        pass
+    except Exception as exc:
+        if isinstance(exc,WildboxHTTPError):
+            message = f"Wildbox вернул HTTP {exc.status}."
+        elif isinstance(exc,WildboxError):
+            message = "Wildbox отклонил запрос или формат отчёта по артикулам изменился."
+        else:
+            message = "Не удалось загрузить и сохранить отчёт Wildbox."
+        with db.connect() as c:
+            c.execute("""INSERT INTO market_cache(key,data) VALUES (%s,%s) ON CONFLICT(key)
+                         DO UPDATE SET data=EXCLUDED.data,fetched_at=now()""",
+                      ("failure|"+key,json.dumps({"error":message})))
+            c.commit()
     finally:
         with _BG_LOCK:
             _BG_KEYS.discard(key)
@@ -136,19 +119,24 @@ def _bg_fetch(tok, params, fields, ttl_h, max_rows, key):
 
 def products(c, tok: str, params: dict, fields: str, ttl_h: float, max_rows: int = 20, background: bool = False) -> dict:
     """background — для запросов сайта: нет свежего — отдаём прошлое (или пусто) с pending и грузим фоном."""
-    key = f"top|{_tid(tok)}|" + json.dumps(params, sort_keys=True) + "|" + fields
+    key = f"top-v2|{_tid(tok)}|" + json.dumps(params, sort_keys=True) + "|" + fields
     hit = c.execute("SELECT data, fetched_at > now() - make_interval(secs => %s) fresh FROM market_cache WHERE key=%s",
                     (ttl_h * 3600, key)).fetchone()
     if hit and hit["fresh"]:
         return hit["data"]
     if background:
+        failure = c.execute("SELECT data FROM market_cache WHERE key=%s AND fetched_at>now()-interval '5 minutes'",
+                            ("failure|"+key,)).fetchone()
+        if failure:
+            return {**(hit["data"] if hit else {"rows":[]}), "error":failure["data"]["error"],"stale":bool(hit)}
         with _BG_LOCK:
             go = key not in _BG_KEYS
             _BG_KEYS.add(key)
         if go:
             _BG.submit(_bg_fetch, tok, params, fields, ttl_h, max_rows, key)
         return {**(hit["data"] if hit else {"rows": [], "notes": None}), "pending": True}
-    res = _call(tok, "get_external_analytics", schema_name="external.products.top", extra_fields=fields, params=params, max_rows=max_rows)
+    tool = "product_report" if "product_ids" in params and ("period" in params or {"date_from","date_to"} <= params.keys()) else "get_external_analytics"
+    res = _call(tok, tool, schema_name="external.products.top", extra_fields=fields, params=params, max_rows=max_rows)
     rows = [{k: v for k, v in r.items() if k != "dynamic"} for r in (res or {}).get("rows") or []]
     data = {"rows": rows, "notes": (res or {}).get("notes"), "sample": (res or {}).get("sample")}
     c.execute("INSERT INTO market_cache(key,data) VALUES (%s,%s) ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, fetched_at=now()",
@@ -161,19 +149,24 @@ def _wb_url(nm: int) -> str:
     return f"https://www.wildberries.ru/catalog/{nm}/detail.aspx"
 
 
-def compare(c, shop: int, nm: int, period: int = 30) -> dict:
+def compare(c, shop: int, nm: int, period: int = 30, date_from=None, date_to=None) -> dict:
     """Наш артикул + его конкуренты: метрики Wildbox за period дней + наши фактические цифры за те же дни (из API WB)."""
     comps = c.execute("""SELECT k.comp_nm_id, k.note, k.created_at, coalesce(u.name, u.email) who FROM competitors k
                          LEFT JOIN users u ON u.id=k.added_by WHERE k.account_id=%s AND k.nm_id=%s ORDER BY k.created_at""",
                       (shop, nm)).fetchall()
     ids = [nm] + [r["comp_nm_id"] for r in comps]
+    end = date_to or today_msk() - timedelta(days=1)
+    start = date_from or end - timedelta(days=period-1)
+    period = (end-start).days+1
     rows, notes, err, pending = {}, None, None, False
-    tok = shop_token(c, shop)
+    tok = assistant_token(c, shop)
     if tok:
         try:
             for i in range(0, len(ids), 20):
                 part = ids[i:i + 20]
-                res = products(c, tok, {"product_ids": ",".join(map(str, part)), "period": period}, FIELDS, ttl_h=6, background=True)
+                dates = {"date_from":start.isoformat(),"date_to":end.isoformat()} if date_from else {"period":period}
+                res = products(c, tok, {"product_ids": ",".join(map(str, part)), **dates}, FIELDS, ttl_h=6, background=True)
+                err = res.get("error") or err
                 notes = res.get("notes") or notes
                 pending = pending or bool(res.get("pending"))
                 for r in res["rows"]:
@@ -182,11 +175,10 @@ def compare(c, shop: int, nm: int, period: int = 30) -> dict:
             err = str(e)
     else:
         err = NO_KEY
-    y = today_msk() - timedelta(days=1)
     mine = c.execute("""SELECT sum((data->>'orders')::numeric) orders, sum((data->>'orders_sum_spp')::numeric) proceeds_spp,
                                sum((data->>'orders_sum')::numeric) proceeds
                         FROM agg_nm_day WHERE account_id=%s AND nm_id=%s AND day BETWEEN %s AND %s""",
-                     (shop, nm, y - timedelta(days=period - 1), y)).fetchone()
+                     (shop, nm, start, end)).fetchone()
     card = c.execute("SELECT vendor_code, title, data->'photos'->0->>'tm' photo FROM nomenclature WHERE account_id=%s AND nm_id=%s",
                      (shop, nm)).fetchone() or {}
     meta = {r["comp_nm_id"]: r for r in comps}
@@ -200,7 +192,7 @@ def compare(c, shop: int, nm: int, period: int = 30) -> dict:
                                              "reviews_diff", "lost_proceeds", "in_stock_percent", "wh_avg_position", "count_keywords",
                                              "sales_percent", "seller", "brand", "create_date")},
                     "promos": w.get("promos")})
-    return {"nm_id": nm, "vendor_code": card.get("vendor_code"), "period": period, "rows": out, "error": err, "notes": notes, "pending": pending,
+    return {"nm_id": nm, "vendor_code": card.get("vendor_code"), "period": period, "rows": out, "error": err, "notes": notes, "pending": pending, "date_from":start,"date_to":end,
             "ours": {k: (float(v) if v is not None else None) for k, v in (mine or {}).items()}}
 
 

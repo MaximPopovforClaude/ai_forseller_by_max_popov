@@ -160,7 +160,7 @@ function Viewer({ id, onBack }: { id: number; onBack: () => void }) {
         ))}
       </div>
       <div className="acc-box">
-        <b>Фотоворонка на момент загрузки (первые 7 фото)</b>
+        <b>Фотоворонка на момент загрузки (до 15 фото)</b>
         {cards.map((k) => (
           <div key={k.nm_id} className="pf-row"><span className="cmp-fn">{k.brand || k.nm_id}</span>
             {c.slides?.[String(k.nm_id)] ? <Slides hashes={c.slides[String(k.nm_id)]} small /> : <span className="hint">слепок снимается, обновите страницу через минуту</span>}</div>))}

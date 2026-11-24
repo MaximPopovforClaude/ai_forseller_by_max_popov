@@ -173,3 +173,36 @@ def download():
     return Response(data, media_type="application/zip", headers={
         "Content-Disposition": 'attachment; filename="seller-analytics-plugin.zip"',
         "Cache-Control": "no-store"})
+
+
+class PointsIn(BaseModel):
+    states: dict[int,str]
+    observed_at: str
+
+
+@router.post('/api/plugin/review_points')
+def review_points(body:PointsIn,u=Depends(current_user),c=Depends(conn)):
+    from datetime import datetime, timezone, timedelta
+    from .product_observations import observe_points
+    if not 1<=len(body.states)<=500 or any(n<=0 or n>=2**63 for n in body.states):
+        raise HTTPException(400,'Нужны артикулы видимой страницы.')
+    allowed = [s for s in _shops(c,u) if s['marketplace']=='wb' and auth.can(s['role'],'editor')]
+    rows = c.execute("""SELECT account_id,nm_id FROM nomenclature WHERE nm_id=ANY(%s) AND account_id=ANY(%s)""",
+                     (list(body.states),[s['id'] for s in allowed])).fetchall()
+    ids = {r['account_id'] for r in rows}
+    if len(ids)!=1 or {r['nm_id'] for r in rows}!=set(body.states):
+        raise HTTPException(400,'Не удалось однозначно определить свой магазин по всем артикулам.')
+    shop = ids.pop()
+    try:
+        at = datetime.fromisoformat(body.observed_at.replace('Z','+00:00'))
+        now = datetime.now(timezone.utc)
+        if at.tzinfo is None or not now-timedelta(minutes=5)<=at<=now+timedelta(seconds=15):
+            raise ValueError('Устаревшее наблюдение. Обнови страницу WB.')
+        changes = observe_points(c,shop,body.states,min(now,at))
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from None
+    if changes:
+        ws = next(s['workspace_id'] for s in auth.shops_for(c,u) if s['id']==shop)
+        _audit(c,u,ws,'review_points/plugin',{'changes':changes})
+    c.commit()
+    return {'ok':True,'changes':changes}

@@ -22,7 +22,7 @@ def card_nm(url):
         p = urlparse(url or '')
         if p.scheme not in ('http','https') or p.hostname not in ('wildberries.ru','www.wildberries.ru') or p.username or p.password or p.port:
             return None
-        m = re.fullmatch(r'/catalog/([1-9][0-9]{0,11})/detail\.aspx/?',p.path)
+        m = re.fullmatch(r'/catalog/([1-9][0-9]{0,11})(?:/detail\.aspx)?/?',p.path)
         return int(m[1]) if m else None
     except ValueError:
         return None

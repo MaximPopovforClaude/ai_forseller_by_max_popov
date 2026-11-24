@@ -5,6 +5,7 @@ const {read, flush} = require('./plugin_regression.cjs');
 function seller(options = {}) {
   const calls = [], messages = [], timers = [], nodes = new Map();
   const stored = {token: 'synthetic-plugin', entry_auto: true, entry_map: {'shop-A': 9}, ...options.stored};
+  let replyCoverage;
   let listener, auth = options.noAuth ? null : {headers: {AuthorizeV3: 'synthetic-session-old'}, revision: 'old'},
     supplier = 'shop-A', reportId, rejected = 0, completed = false;
   const document = {
@@ -20,7 +21,10 @@ function seller(options = {}) {
       if (m.type === 'seller_context') completed = false;
       if (m.type === 'auth_headers') result = auth || {headers: {}};
       if (m.type === 'auth_rejected') {auth = null; rejected++;}
-      if (m.type === 'api' && m.path === '/api/plugin/entry_days') result = {ok: true, data: {days: {}, expected_days: ['2026-11-05']}};
+      if (m.type === 'api' && m.path === '/api/plugin/entry_days') {
+        if (options.holdCoverage) {replyCoverage = done; return;}
+        result = {ok: true, data: {days: {}, expected_days: ['2026-11-05']}};
+      }
       if (m.type === 'api' && m.path === '/api/plugin/trace') completed = true;
       if (m.type === 'fetch_bin') {
         assert.equal(m.url, `https://downloads-content-analytics.wildberries.ru/api/v1/file-manager/download/${reportId}`);
@@ -39,7 +43,9 @@ function seller(options = {}) {
   };
   const context = vm.createContext({chrome, document, Date, URL, AbortSignal, crypto: require('node:crypto').webcrypto, btoa, Uint8Array,
     location: {href: 'https://seller.wildberries.ru/?private=must-not-appear'},
-    setTimeout(fn, ms) {timers.push({fn, ms}); return timers.length;}, setInterval() {},
+    setTimeout(fn, ms) {const timer = {fn, ms}; timers.push(timer); return timer;},
+    clearTimeout(timer) {const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1);},
+    setInterval() {},
     fetch: async (url, opt) => {
       calls.push({url, opt});
       let stage, data = {};
@@ -67,9 +73,39 @@ function seller(options = {}) {
     }
     throw Error('Unbounded request/poll loop');
   }
-  return {click, finish, calls, messages, stored, text: () => nodes.get('mc100-toast')?.textContent || '', rejected: () => rejected, done: () => completed};
+  function status() {let result; listener({type: 'entry_status'}, {}, r => result = r); return result;}
+  const morning=()=>listener({type:"entry_auto_tick"},{},()=>{});
+  return {click, morning, status, finish, calls, messages, stored, releaseCoverage: r => replyCoverage(r),
+    text: () => nodes.get('mc100-toast')?.textContent || '', rejected: () => rejected, done: () => completed};
 }
 (async () => {
+  const morning = seller({});
+  morning.morning(); morning.morning(); await morning.finish();
+  assert.equal(morning.messages.filter(m=>m.type==="upload").length,1);
+  const off = seller({stored:{entry_auto:false}});
+  off.morning(); await off.finish(); assert.equal(off.calls.length,0);
+  const disconnected = seller({stored: {token: ''}});
+  disconnected.click(); await disconnected.finish();
+  assert.match(disconnected.text(), /код/i, 'Manual click silently ignored missing connection');
+  assert.equal(disconnected.calls.length, 0);
+  assert.equal(disconnected.status().running, false);
+  const slow = seller({holdCoverage: true});
+  assert.match(slow.click().text, /Проверяю/);
+  await flush();
+  assert.match(slow.text(), /дни/);
+  assert.equal(slow.click().busy, true);
+  assert.equal(slow.messages.filter(m => m.path === '/api/plugin/entry_days').length, 1);
+  slow.releaseCoverage({ok: false, status: 401, data: {detail: 'Код плагина отозван'}});
+  await slow.finish();
+  assert.match(slow.status().text, /отозван/);
+  assert.equal(slow.status().running, false);
+  assert.equal(slow.calls.length, 0);
+  const hung = seller({holdCoverage: true});
+  hung.click(); await hung.finish();
+  assert.match(hung.text(), /не ответил/);
+  assert.equal(hung.status().running, false);
+  hung.releaseCoverage({ok: true, data: {days: {}}}); await flush();
+  assert.equal(hung.calls.length, 0, 'Late preflight started a report after timeout');
   for (const failStage of ['create', 'poll', 'token']) {
     const s = seller({failStage, refresh: true});
     assert.equal(s.click().busy, false); assert.equal(s.click().busy, true);

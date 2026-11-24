@@ -61,7 +61,9 @@ BLOCKS = {
                      "window_days": 7, "loss_weeks": 2, "cooldown_h": 72, "up_stock_days": 21, "season_loss_pct": 20, "season_organic_pct": 20,
                      "managers": "", "seasons": ""},
     },
-    "prices": {"title": "Цены", "soon": True, "about": "Цены и скидки — вручную, полуавтоматически, автоматически."},
+    "prices": {"title": "Репрайсер", "mp": ("wb",), "scope": "Цены и скидки",
+               "about": "Рекомендации по цене товара. Отправку каждой цены подтверждает пользователь.",
+               "writes": {("POST", "prices", "/api/v2/upload/task")}, "defaults": {"price_mode": "confirm"}},
 }
 
 
@@ -78,6 +80,9 @@ def block(c, shop: int, key: str) -> dict:
 
 def save_block(c, shop: int, key: str, enabled: bool, settings: dict, uid: int) -> dict:
     d = BLOCKS[key].get("defaults", {})
+    if key == "prices" and (settings.get("price_mode", "confirm") not in ("suggest", "confirm")
+                            or "mode" in settings or "auto" in settings):
+        raise ActionDenied("Автоматическая смена цен запрещена")
     clean = {k: settings[k] for k in d if k in settings}
     for k in MODE_KEYS:
         if k in clean and clean[k] not in MODES:
@@ -241,7 +246,7 @@ def _write_token(c, shop: int, purpose: str = "main") -> str | None:
 
 
 def scopes_ok(c, shop: int, key: str) -> bool:
-    inf = write_info(c, shop)
+    inf = write_info(c, shop, "prices" if key == "prices" and split(c, shop) else "main")
     if inf and inf.get("kind") == "Ozon":                                                                          
         return True
     return bool(inf) and BLOCKS[key].get("scope", "") in (inf.get("scopes") or [])
@@ -263,7 +268,9 @@ def can_write(c, shop: int, key: str) -> str | None:
         return "Взаимодействия магазина остановлены кнопкой «Стоп»"
     if not block(c, shop, key)["enabled"]:
         return f"Блок «{BLOCKS[key]['title']}» выключен в настройках взаимодействий"
-    if not _write_token(c, shop):
+    if key == "prices" and block(c, shop, key)["settings"].get("price_mode") != "confirm":
+        return "Включён режим «Только предлагать»"
+    if not _write_token(c, shop, "prices" if key == "prices" and split(c, shop) else "main"):
         return "Не добавлен ключ на запись (Взаимодействия → Ключ на запись)"
     if not scopes_ok(c, shop, key):
         return f"В ключе на запись нет раздела «{BLOCKS[key]['scope']}»"
@@ -274,11 +281,14 @@ HOST_SCOPE = {"prices": "Цены и скидки", "content": "Контент",
 
 
 def wb_write(c, shop: int, key: str, method: str, host: str, path: str, body, *, uid=None, by_ai=False,
-             target=None, before=None, params: dict | None = None):
+             target=None, before=None, params: dict | None = None, repricer_quote=None):
     """Единственная точка записи в WB. Проверки → лимит → вызов → api_log + action_log. Ошибка — ActionDenied с текстом."""
     from .wb import HOSTS, WB, RateLimited, WBError
     if (method, host, path) not in BLOCKS[key]["writes"]:
         raise ActionDenied(f"{method} {path}: метод не входит в блок «{BLOCKS[key]['title']}»")
+    if key == "prices":
+        if by_ai or not uid or not repricer_quote:
+            raise ActionDenied("Цену репрайсера должен подтвердить пользователь")
     why = can_write(c, shop, key)
     if why:
         raise ActionDenied(why)
@@ -293,10 +303,21 @@ def wb_write(c, shop: int, key: str, method: str, host: str, path: str, body, *,
     w.c, w.acc = c, acc
     bucket = f"{host}:{path}"
     status, err = None, None
+    claimed = False
     accepted, data, response_valid = False, None, True
     t0 = time.monotonic()
     try:
         w._wait_slot(bucket, 30)
+        if key == "prices":
+            from .repricer_apply import consume_dispatch
+            consume_dispatch(c, shop, uid, repricer_quote, body)
+            claimed = True
+            purpose = "prices" if split(c, shop) else "main"
+            permitted = c.execute("""SELECT 1 FROM account_write_tokens
+                WHERE account_id=%s AND purpose=%s AND (info->'scopes') ? %s
+                FOR SHARE""", (shop, purpose, PRICE_SCOPE)).fetchone()
+            if not permitted:
+                raise ActionDenied("Право на изменение цен отозвано")
         r = httpx.request(method, HOSTS[host] + path, json=body, params=params, timeout=30, headers={"Authorization": _write_token(c, shop, purpose)})
         status = r.status_code
         if status == 429:
@@ -315,6 +336,9 @@ def wb_write(c, shop: int, key: str, method: str, host: str, path: str, body, *,
         accepted = response_valid and 200 <= status < 300 and not (isinstance(data, dict) and (data.get('errors') or data.get('error')))
         if key == 'ads' and path == '/adv/v2/seacat/save-ad':
             accepted = accepted and type(data) is int and data > 0
+        if key == 'prices' and not (accepted and isinstance(data,dict) and isinstance(data.get('data'),dict)
+                                    and type(data['data'].get('id')) is int and data['data']['id']>0):
+            raise ActionDenied("WB не подтвердил номер заявки. Проверьте историю перед дальнейшими действиями")
         if key == 'ads' and not accepted:
             raise ActionDenied('WB: ответ не подтвердил результат команды. Проверьте состояние кампании перед новой попыткой')
     except (RateLimited, WBError, httpx.HTTPError) as e:
@@ -332,6 +356,11 @@ def wb_write(c, shop: int, key: str, method: str, host: str, path: str, body, *,
         if key == 'ads' and accepted:
             from .ad_history import command
             command(c, shop, path, body, params, before, data, uid, datetime.now(timezone.utc), action_id)
+        if claimed:
+            task = data['data']['id'] if accepted and not err and isinstance(data, dict) and isinstance(data.get('data'), dict) else None
+            outcome = 'sent' if task else 'rejected' if status in (400,401,403,422,429) else 'uncertain'
+            c.execute("""UPDATE repricer_submissions SET status=%s,wb_id=%s
+                         WHERE dispatch_nonce=%s AND status='dispatching'""",(outcome,task,repricer_quote.nonce))
         c.commit()
     return data
 

@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { http } from "./api";
+import { WildboxGuide } from "./WildboxGuide";
 import { describeAiAccess, type AiAccess } from "./aiAccess";
 
 type Prov = { id: string; title: string; model: string; keys: string };
 type St = AiAccess & { connected: boolean; added_at: string | null; who: string | null; can_edit: boolean; plan?: string;
+  api_key_saved?: boolean; mcp_link_saved?: boolean; link_pending?: boolean;
+  catalog?: { message: string; total: number; market_reads?: number; tools: { name: string; fields: string[] }[] };
   provider?: string | null; model?: string | null; providers?: Prov[] };
 
 const KINDS = {
@@ -12,7 +15,7 @@ const KINDS = {
     + "Оплачивает владелец ключа; редакторы магазинов этого аккаунта смогут запускать генерацию. Фото и задание передаются OpenAI только при запуске. "
     + "Проверка ключа бесплатная, без генерации. Для рисования могут потребоваться баланс API и верификация организации OpenAI." },
   wildbox: { title: "Wildbox", name: "Wildbox", hint: "Нужен для вкладок «Конкуренты», «МониторингКонкурентов» и разделов ИИ-сводки про конкурентов и нишу: "
-    + "данные рынка берутся по вашему тарифу Wildbox. Ключ — в личном кабинете Wildbox (раздел API / MCP)." },
+    + "данные рынка берутся по вашему тарифу Wildbox. Укажите API-ключ и персональную ссылку MCP v2 из своего кабинета Wildbox." },
   claude: { title: "Нейросеть", name: "нейросети", hint: "Свой ключ нейросети — Claude, ChatGPT, Gemini или DeepSeek: она пишет ИИ-сводку на главной, "
     + "разбор дня, отвечает в Стометрике, готовит черновики отзывов и карточек. Цифры считает сервис, нейросеть только объясняет. "
     + "Нейросеть ничего не меняет в сервисе и кабинете: у неё доступ только на чтение, любые изменения — черновиком, записываете вы кнопкой. "
@@ -24,6 +27,7 @@ export function SecretKey({ wsId, kind }: { wsId: number; kind: keyof typeof KIN
   const K = KINDS[kind];
   const [st, setSt] = useState<St | null>(null);
   const [tok, setTok] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
   const [prov, setProv] = useState("anthropic");
   const [model, setModel] = useState("");
   const [open, setOpen] = useState(false);
@@ -39,7 +43,7 @@ export function SecretKey({ wsId, kind }: { wsId: number; kind: keyof typeof KIN
   };
   useEffect(() => {
     generation.current += 1;
-    setSt(null); setErr(""); setOk(""); setTok(""); setOpen(false);
+    setSt(null); setErr(""); setOk(""); setTok(""); setMcpUrl(""); setOpen(false); setBusy(false);
     void load();
     return () => { generation.current += 1; };
   }, [wsId, kind]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -54,10 +58,19 @@ export function SecretKey({ wsId, kind }: { wsId: number; kind: keyof typeof KIN
     </div>
     );
   }
-  const save = () => {
-    setBusy(true); setErr("");
-    http.put(`/api/workspaces/${wsId}/secret/${kind}`, kind === "claude" ? { token: tok, provider: prov, model: model.trim() || null } : { token: tok }).then(() => { setTok(""); setOpen(false); setOk(`Ключ ${K.name} подключён`); load(); })
-      .catch((e) => setErr(e.message)).finally(() => setBusy(false));
+  const save = (recheck = false) => {
+    const current = generation.current;
+    const payload = recheck ? { token: "", recheck_link: true }
+      : kind === "wildbox" ? { token: tok.trim(), mcp_url: mcpUrl.trim() }
+      : kind === "claude" ? { token: tok, provider: prov, model: model.trim() || null } : { token: tok };
+    setBusy(true); setErr(""); setOk("");
+    http.put<{ market_ready?: boolean }>(`/api/workspaces/${wsId}/secret/${kind}`, payload).then((result) => {
+      if (generation.current !== current) return;
+      setTok(""); setMcpUrl(""); setOpen(false);
+      setOk(result?.market_ready === false ? "" : kind === "wildbox" ? "Ссылка проверена. Метод аналитики найден." : `${K.title} подключён`);
+      load();
+    }).catch((e) => { if (generation.current === current) setErr(e.message); })
+      .finally(() => { if (generation.current === current) setBusy(false); });
   };
   return (
     <div className="acc-box">
@@ -67,7 +80,10 @@ export function SecretKey({ wsId, kind }: { wsId: number; kind: keyof typeof KIN
         <a href="https://platform.openai.com/usage" target="_blank" rel="noreferrer">Расход API</a>{" · "}
         <a href="https://developers.openai.com/api/docs/pricing" target="_blank" rel="noreferrer">Тарифы OpenAI</a></div>}
       <div className="acc-row"><span>Статус</span>
-        {st.connected ? <>✓ подключён{st.provider ? ` — ${st.providers?.find((p) => p.id === st.provider)?.title ?? st.provider}, модель ${st.model}` : ""}{st.added_at ? ` ${new Date(st.added_at).toLocaleDateString("ru-RU")}` : ""}{st.who ? ` (${st.who})` : ""}</> : "не подключён"}
+        {kind === "wildbox" ? (st.link_pending ? "Wildbox ответил. Для автоматических отчётов не найден совместимый метод."
+          : st.mcp_link_saved ? "✓ Персональная ссылка проверена. Метод аналитики найден."
+          : st.api_key_saved ? "API-ключ сохранён. Персональная ссылка MCP v2 ещё не проверена." : "не подключён")
+          : st.connected ? <>✓ подключён{st.provider ? ` — ${st.providers?.find((p) => p.id === st.provider)?.title ?? st.provider}, модель ${st.model}` : ""}{st.added_at ? ` ${new Date(st.added_at).toLocaleDateString("ru-RU")}` : ""}{st.who ? ` (${st.who})` : ""}</> : "не подключён"}
       </div>
       {st.can_edit && (open || !st.connected) && st.providers && <>
         <div className="acc-row"><span>Нейросеть</span>
@@ -78,16 +94,33 @@ export function SecretKey({ wsId, kind }: { wsId: number; kind: keyof typeof KIN
         </div>
         <div className="hint">Ключ: {st.providers.find((p) => p.id === prov)?.keys}. Модель можно не указывать — возьмём рекомендованную.</div>
       </>}
-      {st.can_edit && (open || !st.connected ? (
-        <div className="acc-row"><span>Ключ</span>
-          <input type="password" autoComplete="off" value={tok} onChange={(e) => setTok(e.target.value)} placeholder={`вставьте ключ ${K.name}`} style={{ flex: 1, minWidth: 220 }} />
-          <button disabled={busy || !tok.trim()} onClick={save}>{busy ? "Проверяю…" : "Сохранить"}</button>
-          {open && <button className="link" onClick={() => setOpen(false)}>отмена</button>}
+      {kind === "wildbox" && st.link_pending && <>
+        <div className="hint">Новая ссылка сохранена для повторной проверки. {st.mcp_link_saved ? "Для отчётов используется предыдущая проверенная ссылка." : ""}</div>
+        {st.can_edit && st.catalog?.market_reads === undefined &&
+          <p>Нажмите «Проверить сохранённую ссылку», чтобы подключить доступные отчёты к Стометрику.</p>}
+        {st.catalog?.market_reads !== undefined && <p>Методов рыночной аналитики для Стометрика при проверке ссылки — {st.catalog.market_reads} из {st.catalog.total}.</p>}
+        {st.catalog && <details><summary>Какие инструменты вернул Wildbox ({st.catalog.tools.length === st.catalog.total
+          ? st.catalog.total : `${st.catalog.tools.length} из ${st.catalog.total}`})</summary>
+          <p>{st.catalog.message}.</p>
+          <ul>{st.catalog.tools.map((tool, i) => <li key={i}><code>{tool.name}</code>{tool.fields.length > 0 && " (" + tool.fields.join(", ") + ")"}</li>)}</ul>
+        </details>}
+        {st.can_edit && !open && <button disabled={busy} onClick={() => save(true)}>{busy ? "Проверяю…" : "Проверить сохранённую ссылку"}</button>}
+      </>}
+      {kind === "wildbox" && st.can_edit && (st.link_pending || st.mcp_link_saved) &&
+        <p><a href={`/api/workspaces/${wsId}/wildbox/catalog`} target="_blank" rel="noopener noreferrer">Скачать каталог методов Wildbox (JSON)</a></p>}
+      {kind === "wildbox" && st.can_edit && (st.connected || st.link_pending || st.mcp_link_saved) && <WildboxGuide key={wsId} wsId={wsId} />}
+      {st.can_edit && (open || (!st.connected && !st.link_pending) ? (
+        <div className="acc-row"><span>{kind === "wildbox" ? "API-ключ" : "Ключ"}</span>
+          <input type="password" autoComplete="off" value={tok} onChange={(e) => setTok(e.target.value)} aria-label="API-ключ" placeholder={kind === "wildbox" && st.api_key_saved ? "оставьте пустым, чтобы сохранить прежний" : `вставьте ключ ${K.name}`} style={{ flex: 1, minWidth: 220 }} />
+          {kind === "wildbox" && <label>Ссылка MCP v2 <input type="password" autoComplete="off" spellCheck={false}
+            value={mcpUrl} onChange={(e) => setMcpUrl(e.target.value)} placeholder="Персональная ссылка Wildbox" /></label>}
+          <button disabled={busy || (kind === "wildbox" ? !mcpUrl.trim() || (!st.api_key_saved && !tok.trim()) : !tok.trim())} onClick={() => save()}>{busy ? "Проверяю…" : "Сохранить"}</button>
+          {open && <button className="link" onClick={() => { setOpen(false); setTok(""); setMcpUrl(""); setErr(""); }}>отмена</button>}
         </div>
       ) : (
         <div className="acc-row"><span></span>
-          <button onClick={() => setOpen(true)}>Заменить ключ</button>
-          <button className="link" onClick={() => confirm(`Отключить ${K.name} от кабинета?`)
+          <button disabled={busy} onClick={() => setOpen(true)}>{kind === "wildbox" ? (st.mcp_link_saved || st.link_pending ? "Изменить подключение" : "Добавить ссылку MCP v2") : "Заменить ключ"}</button>
+          <button disabled={busy} className="link" onClick={() => confirm(`Отключить ${K.name} от кабинета?`)
             && http.del(`/api/workspaces/${wsId}/secret/${kind}`).then(() => { setOk(`${K.name} отключён`); load(); }).catch((e) => setErr(e.message))}>отключить</button>
         </div>
       ))}

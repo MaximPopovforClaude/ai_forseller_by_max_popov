@@ -230,12 +230,12 @@ def _kw_put(ctx, items) -> int:
             if not q:
                 continue
             ctx.c.execute(
-                """INSERT INTO wb_ad_kw_daily(account_id,advert_id,nm_id,query,day,views,clicks,atbs,orders,shks,spend,avg_pos,cpc)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """INSERT INTO wb_ad_kw_daily(account_id,advert_id,nm_id,query,day,views,clicks,atbs,orders,shks,spend,avg_pos,cpc,observed_fields)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (account_id,advert_id,nm_id,query,day) DO UPDATE SET views=EXCLUDED.views, clicks=EXCLUDED.clicks,
-                     atbs=EXCLUDED.atbs, orders=EXCLUDED.orders, shks=EXCLUDED.shks, spend=EXCLUDED.spend, avg_pos=EXCLUDED.avg_pos, cpc=EXCLUDED.cpc""",
+                     atbs=EXCLUDED.atbs, orders=EXCLUDED.orders, shks=EXCLUDED.shks, spend=EXCLUDED.spend, avg_pos=EXCLUDED.avg_pos, cpc=EXCLUDED.cpc, observed_fields=EXCLUDED.observed_fields""",
                 (ctx.acc["id"], it["advertId"], it["nmId"], q[:300], x["date"][:10], s.get("views"), s.get("clicks") or 0, s.get("atbs") or 0,
-                 s.get("orders") or 0, s.get("shks") or 0, s.get("spend") or 0, s.get("avgPos"), s.get("cpc")))
+                 s.get("orders") or 0, s.get("shks") or 0, s.get("spend") or 0, s.get("avgPos"), s.get("cpc"), [k for k in ("clicks","spend","orders") if s.get(k) is not None]))
             n += 1
     return n
 
@@ -293,11 +293,15 @@ def run_kw_lists(ctx) -> dict:
                                                                                
                                                                                       
         parsed = keywords.parse_chunk(chunk, lst, minus, bids)
+        before = changed
         with ctx.c.transaction():
             for (a, n), parts in sorted(parsed.items()):
                 changed += keywords.save(ctx.c, acc, a, n, parts, at, names.get(a))
                 incomplete += len(parts) < 3
                 observed += 'lists' in parts
+            if changed > before:
+                from ..keyword_evidence import capture
+                capture(ctx.c, acc, at)
         ctx.c.commit()
     return {"pairs": len(pairs), "with_lists": observed, "incomplete_pairs": incomplete, "changes": changed}
 

@@ -160,8 +160,8 @@ def run_stocks(ctx: Ctx) -> dict:
     ctx.c.execute("DELETE FROM oz_stocks WHERE account_id=%s AND snap_at < now() - interval '35 days'", (ctx.acc["id"],))
                                                                       
     if skus:
-        ctx.c.execute('INSERT INTO balance_stock_runs(account_id,source,snap_at,row_count) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',
-                      (ctx.acc['id'],'oz_stocks',snap,n))
+        from .product_observations import finish_stocks
+        finish_stocks(ctx.c, ctx.acc['id'], 'oz_stocks', snap, n)
     ctx.c.commit()
     return {"rows": n, "skus": len(skus)}
 

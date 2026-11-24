@@ -21,18 +21,19 @@ def browser(request, response):
 class IssueIn(BaseModel):
     delivery: Literal["manual", "telegram"] = "telegram"
     confirm_email: str = Field(max_length=320)
+    workspace_id: int | None = Field(default=None, gt=0)
 
 
 @router.post("/api/admin/users/{uid}/password-reset")
 def admin_reset(uid: int, body: IssueIn, request: Request, response: Response,
                 u=Depends(current_user), c=Depends(conn)):
     browser(request, response)
-    target = reset.authorize(c, u, uid)
+    target = reset.authorize(c, u, uid, body.workspace_id, service_admin=True)
     if target["email"] != body.confirm_email.strip().lower():
         raise HTTPException(409, "Данные пользователя изменились. Обновите список.")
-    link = reset.issue(c, target, u["id"], body.delivery)
+    link = reset.issue(c, target, u["id"], body.delivery, workspace=body.workspace_id)
     if body.delivery == "telegram":
-        reset.deliver(c, target, u["id"], None, link)
+        reset.deliver(c, target, u["id"], body.workspace_id, link)
     return jsonable_encoder({"ok": True, "expires_at": link["expires_at"],
                              **({"url": link["url"]} if body.delivery == "manual" else {})})
 

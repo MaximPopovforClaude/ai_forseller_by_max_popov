@@ -133,7 +133,7 @@ def _brand(c, shop: int) -> str:
 def _sources(c, pid: int, n: int = 4) -> list[str]:
     """Несколько фото-исходников (уменьшенные копии) — чтобы ИИ видел сам товар."""
     out = []
-    for f in c.execute("SELECT id, account_id FROM vis_files WHERE project_id=%s AND kind='source' ORDER BY id LIMIT %s", (pid, n)):
+    for f in visual.render_sources(c, pid)[:n]:
         TMP.mkdir(parents=True, exist_ok=True)
         t = TMP / f"src_{f['id']}.jpg"
         if not t.exists():
@@ -382,7 +382,7 @@ def step_brief(c, shop: int, p: dict, uid: int | None) -> str:
         return step_adapt(c, shop, p, uid, int(g["adapt_from"]))
     if not g.get("goals"):
         raise StepError("Сначала шаг «Цели и воронки»")
-    srcs = visual.files(c, p["id"])
+    srcs = visual.render_sources(c, p["id"])
     src_list = "\n".join(f"- исходник #{f['id']}: {f['name']}" for f in srcs) or "- исходников нет (попросить фото)"
     used = []
     for f in g.get("funnels") or []:
@@ -426,7 +426,7 @@ def step_adapt(c, shop: int, p: dict, uid: int | None, bid: int) -> str:
                        WHERE b.id=%s AND b.account_id=%s""", (bid, shop)).fetchone()
     if not src:
         raise StepError("Исходное ТЗ не найдено")
-    srcs = visual.files(c, p["id"])
+    srcs = visual.render_sources(c, p["id"])
     if not srcs:
         raise StepError("Нет фото этого товара — загрузите исходники или фото с карточки WB")
     src_list = "\n".join(f"- исходник #{f['id']}: {f['name']}" for f in srcs)
@@ -467,7 +467,7 @@ def adapt_start(c, shop: int, bid: int, nm: int, uid: int) -> int:
     c.commit()
     visual.ensure_sources(c, shop, pid, uid)
     c.commit()
-    if not visual.files(c, pid):
+    if not visual.render_sources(c, pid):
         raise StepError("У этого артикула нет фото на WB — загрузите исходники в его проекте и перенесите ещё раз")
     if not start(shop, pid, ["brief"], uid):
         raise StepError("Нейросеть уже работает над этим товаром — дождитесь")

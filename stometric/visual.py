@@ -48,7 +48,7 @@ def create(c, shop: int, uid: int, nm: int | None, title: str, description: str)
         description = description.strip() or d.get("description") or ""
     if not title.strip():
         raise VisualError("Напишите, что это за товар")
-    return c.execute("""INSERT INTO vis_projects(account_id,nm_id,title,description,created_by) VALUES (%s,%s,%s,%s,%s) RETURNING id""",
+    return c.execute("""INSERT INTO vis_projects(account_id,nm_id,title,description,created_by,source_mode) VALUES (%s,%s,%s,%s,%s,'uploaded') RETURNING id""",
                      (shop, nm, title.strip()[:300], description.strip()[:6000], uid)).fetchone()["id"]
 
 
@@ -86,6 +86,9 @@ def save(c, shop: int, pid: int | None, kind: str, name: str, raw: bytes, uid: i
     if pid and kind == "source":
         dup = c.execute("SELECT id, name FROM vis_files WHERE project_id=%s AND kind='source' AND sha=%s", (pid, sha)).fetchone()
         if dup:
+            if origin == "загрузка":
+                c.execute("UPDATE vis_files SET meta=meta || %s::jsonb WHERE id=%s",
+                          (json.dumps({"uploaded": True}), dup["id"]))
             return {"id": dup["id"], "name": dup["name"], "dup": True}
         n = c.execute("SELECT count(*) n FROM vis_files WHERE project_id=%s AND kind='source'", (pid,)).fetchone()["n"]
         if n >= MAX_SOURCES:
@@ -107,8 +110,17 @@ def files(c, pid: int, kind: str = "source") -> list[dict]:
                      (pid, kind)).fetchall()
 
 
+def render_sources(c, pid):
+    return c.execute("""SELECT f.id, f.name, f.sha, f.mime, f.account_id FROM vis_files f
+                        JOIN vis_projects p ON p.id=f.project_id AND p.account_id=f.account_id
+                        WHERE p.id=%s AND f.kind='source' AND (
+                            p.source_mode='legacy' OR (p.source_mode='selected' AND f.id=ANY(p.source_ids))
+                            OR (p.source_mode='uploaded' AND (f.origin='загрузка' OR f.meta->>'uploaded'='true')))
+                        ORDER BY f.id""", (pid,)).fetchall()
+
+
 def file_path(c, shop: int, fid: int) -> dict:
-    r = c.execute("SELECT path, mime, name FROM vis_files WHERE id=%s AND account_id=%s", (fid, shop)).fetchone()
+    r = c.execute("SELECT path, mime, name, sha FROM vis_files WHERE id=%s AND account_id=%s", (fid, shop)).fetchone()
     if not r or not Path(r["path"]).exists():
         raise VisualError("Нет файла")
     return r
@@ -231,8 +243,8 @@ def fetch_link(url: str, want: str) -> list[tuple[str, bytes, str]]:
 
 def ensure_sources(c, shop: int, pid: int, uid: int | None) -> int:
     """Self-hosted application component."""
-    p = c.execute("SELECT nm_id FROM vis_projects WHERE id=%s AND account_id=%s", (pid, shop)).fetchone()
-    if not p or not p["nm_id"] or c.execute("SELECT 1 FROM vis_files WHERE project_id=%s AND kind='source' LIMIT 1", (pid,)).fetchone():
+    p = c.execute("SELECT nm_id,source_mode FROM vis_projects WHERE id=%s AND account_id=%s", (pid, shop)).fetchone()
+    if not p or p["source_mode"] != "legacy" or not p["nm_id"] or c.execute("SELECT 1 FROM vis_files WHERE project_id=%s AND kind='source' LIMIT 1", (pid,)).fetchone():
         return 0
     try:
         return import_card_photos(c, shop, pid, p["nm_id"], uid)

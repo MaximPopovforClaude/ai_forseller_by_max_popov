@@ -295,7 +295,8 @@ def workspace(ws_id: int, u=Depends(current_user), c=Depends(conn)):
     from .__main__ import FIRST_LOAD
     reset_role = c.execute("SELECT role,shop_ids FROM memberships WHERE workspace_id=%s AND user_id=%s", (ws_id, u["id"])).fetchone()
     can_reset = bool(not u.get("_mcp") and reset_role and auth.can(reset_role["role"], "admin") and reset_role["shop_ids"] is None)
-    return jsonable_encoder({**ws, "can_reset_passwords": can_reset, "first_load_total": len(FIRST_LOAD), "role": role, "role_title": ROLE_TITLE.get(role, role), "roles": ROLE_TITLE,
+    return jsonable_encoder({**ws, "can_reset_passwords": can_reset, "can_create_reset_link": can_reset and bool(u["is_superadmin"]),
+                             "first_load_total": len(FIRST_LOAD), "role": role, "role_title": ROLE_TITLE.get(role, role), "roles": ROLE_TITLE,
                              "shops": shops, "members": members, "plans": PLANS, "can_set_plan": bool(u["is_superadmin"])})
 
 
@@ -845,14 +846,15 @@ def notify_get(u=Depends(current_user), c=Depends(conn)):
     bot = asb or _notify_bot_username()                                                                 
                                                                                                  
     on = s["chat_id"] is not None and (not asb or (s["bot"] == "assistant" and u.get("telegram_id") == s["chat_id"]))
-    from .news import KINDS
+    from .news import KINDS, kind_on
     return {"connected": on, "old_bot": s["chat_id"] is not None and not on, "assistant": bool(asb),
             "daily": s["daily"], "daily_time": s["daily_time"].strftime("%H:%M"), "alerts": s["alerts"], "ai": s["ai"],
             "daily_mine": s["daily_mine"],
             "shops": [{"id": x["id"], "title": x["title"] or x["name"], "mp": x["marketplace"], "workspace": x["workspace"],
                        "on": x["id"] not in (s["muted_shops"] or [])} for x in auth.shops_for(c, u)], "is_staff": bool(c.execute("SELECT 1 FROM staff WHERE user_id=%s", (u["id"],)).fetchone()),
             "send_from": s["send_from"].strftime("%H:%M"), "send_to": s["send_to"].strftime("%H:%M"),
-            "kinds": [{"key": k, "title": tt, "on": (s["kinds"] or {}).get(k) is not False} for k, tt, _ in KINDS],
+            "kinds": [{"key": k, "title": tt, "on": kind_on(s["kinds"], k)} for k, tt, _ in KINDS],
+            "notes": s["notes"], "stock_days": s["stock_days"],
             "bot": bot, "link": f"https://t.me/{bot}?start={code}" if bot else None}
 
 
@@ -861,6 +863,8 @@ class NotifyIn(BaseModel):
     daily_time: str
     alerts: bool
     ai: bool = True
+    notes: dict[str, str] | None = None
+    stock_days: int | None = None
     kinds: dict[str, bool] | None = None
     send_from: str | None = None                                                                              
     send_to: str | None = None
@@ -884,6 +888,16 @@ def notify_put(body: NotifyIn, u=Depends(current_user), c=Depends(conn)):
         c.execute("UPDATE notify_settings SET muted_shops=%s WHERE user_id=%s", (sorted(set(body.muted_shops) & mine_ids), u["id"]))
     if body.daily_mine is not None:
         c.execute("UPDATE notify_settings SET daily_mine=%s WHERE user_id=%s", (body.daily_mine, u["id"]))
+    if body.notes is not None:
+        from .news import KIND_KEYS
+        if any(k not in KIND_KEYS or len(v) > 250 for k, v in body.notes.items()):
+            raise HTTPException(400, "Подпись события может содержать до 250 символов")
+        c.execute("UPDATE notify_settings SET notes=notes || %s::jsonb WHERE user_id=%s",
+                  (json.dumps({k: v.strip() for k,v in body.notes.items()}), u["id"]))
+    if body.stock_days is not None:
+        if not 1 <= body.stock_days <= 365:
+            raise HTTPException(400, "Порог остатка должен быть от 1 до 365 дней")
+        c.execute("UPDATE notify_settings SET stock_days=%s WHERE user_id=%s", (body.stock_days,u["id"]))
     if body.kinds is not None:
         from .news import KIND_KEYS
         c.execute("UPDATE notify_settings SET kinds = kinds || %s::jsonb WHERE user_id=%s",
@@ -1260,7 +1274,8 @@ def news_feed(shop_id: int, kind: str | None = None, nm_id: int | None = None, b
     if not auth.can(auth.shop_role(c, u, shop_id), "viewer"):
         raise HTTPException(403, "Нет доступа к магазину")
     from . import news
-    return jsonable_encoder(news.feed(c, shop_id, kind or None, nm_id, before))
+    setting = c.execute("SELECT stock_days FROM notify_settings WHERE user_id=%s", (u["id"],)).fetchone()
+    return jsonable_encoder(news.feed(c, shop_id, kind or None, nm_id, before, stock_days=(setting or {}).get("stock_days") or 7))
 
 
 @app.get("/api/health")
@@ -1280,6 +1295,8 @@ app.include_router(api_billing.router)
 from . import api_owner_ai
 app.include_router(api_owner_ai.router)
 app.include_router(api_actions.router)
+from . import api_repricer
+app.include_router(api_repricer.router)
 app.include_router(api_questions.router)
 app.include_router(api_ads.router)
 app.include_router(api_total.router)
@@ -1287,6 +1304,9 @@ from . import api_balance
 app.include_router(api_balance.router)
 app.include_router(api_kb.router)
 app.include_router(api_visual.router)
+from . import api_product_video
+app.include_router(api_product_video.router)
+app.include_router(api_product_video.library_router)
 app.include_router(api_staff.router)
 app.include_router(api_cards.router)
 app.include_router(api_seo.router)

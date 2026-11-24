@@ -1,3 +1,4 @@
+import { Repricer } from "./Repricer";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgGridReact } from "ag-grid-react";
 import { AllCommunityModule, ModuleRegistry, themeQuartz, colorSchemeDark, colorSchemeLight, type CellStyle, type ColDef, type ColGroupDef } from "ag-grid-community";
@@ -738,7 +739,7 @@ export default function App() {
         </div>
       </div>}
       {me.terms_need && <TermsGate onDone={loadMe} />}
-      {!presentingTotal && <Sidebar homeInWork={true} me={{ ...me, tabs: tabsList }} allTabs={allTabs} hidden={hiddenKeys} onHidden={saveHidden} ws={ws} open={sideOpen} onToggle={() => setSideOpen((x) => !x)} page={page} tab={tab} onTab={openTab}
+      {!presentingTotal && <Sidebar repricerEnabled={!!shop && !isOz && !isYm} homeInWork={true} me={{ ...me, tabs: tabsList }} allTabs={allTabs} hidden={hiddenKeys} onHidden={saveHidden} ws={ws} open={sideOpen} onToggle={() => setSideOpen((x) => !x)} page={page} tab={tab} onTab={openTab}
         onPage={(p) => { setPage(p); if (narrow()) setSideOpen(false); }} theme={theme}
         onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onLogout={() => api.logout().then(() => setNeed(true))}
         onAssistant={() => { setAsOpen((x) => !x); if (narrow()) setSideOpen(false); }} />}
@@ -859,7 +860,7 @@ export default function App() {
         {(page === "account" || page === "members") && wsId && (<Account key={`account:${wsId}`} me={me} wsId={wsId} page={page} onChanged={loadMe} />)}
         {page === "calendar" && wsId && <Calendar key={`calendar:${wsId}:${calendarDay || ''}`} wsId={wsId} workspaces={me.workspaces} initialDay={calendarDay} />}
         {page === "billing" && wsId && <Billing wsId={wsId} />}
-        {page === "ai" && wsId && <AiLinks wsId={wsId} />}
+        {page === "ai" && wsId && <AiLinks key={wsId} wsId={wsId} />}
         {page === "referral" && <Referral />}
         {page === "admin" && me.user.superadmin && (<Admin onShopsChanged={loadMe} />)}
         {page === "about" && <AboutPage />}
@@ -870,6 +871,7 @@ export default function App() {
           : <Reviews shop={shop} onSettings={() => setPage("actions")} />)}
         {page === "questions" && shop && (isOz || isYm ? <div className="hint">Вопросы пока только для WB. Выберите магазин WB.</div>
           : <Questions shop={shop} onSettings={() => setPage("actions")} />)}
+        {page === "repricer" && shop && !isOz && !isYm && <Repricer key={shop} shop={shop} onSettings={() => setPage("actions")} onTab={(key,id)=>{if(id)setNm(String(id));openTab(key);}} />}
         {page === "actions" && shop && (isYm ? <div className="hint">Взаимодействия с кабинетом Яндекс Маркета — позже. Магазин Маркета пока только для аналитики.</div>
           : <Actions shop={shop} />)}
         {page === "total" && <Total dark={theme === "dark"} presentation={totalPresentation} onPresentationChange={changeTotalPresentation} shopIds={me.shops.map(s => s.id)} />}
@@ -878,7 +880,7 @@ export default function App() {
         {page === "ads" && shop && (isOz || isYm ? <div className="hint">Управление рекламой Ozon — следующим шагом. Выберите магазин WB.</div>
           : <Ads shop={shop} onSettings={() => setPage("actions")} />)}
         {page === "seo" && shop && (isOz || isYm ? <div className="hint">SEO пока только для магазинов WB. Выберите магазин WB.</div> : <SeoBlock shop={shop} />)}
-        {page === "visual" && shop && (isOz || isYm ? <div className="hint">Визуал пока только для магазинов WB. Выберите магазин WB.</div> : <VisualBlock shop={shop} />)}
+        {page === "visual" && shop && (isOz || isYm ? <div className="hint">Визуал пока только для магазинов WB. Выберите магазин WB.</div> : <VisualBlock shop={shop} videoEnabled={true} />)}
         {page === "cards" && shop && (isOz || isYm ? <div className="hint">Редактирование карточек Ozon — позже. Выберите магазин WB.</div>
           : <Cards shop={shop} initNm={cardsNm} onSettings={() => setPage("actions")} />)}
         {page === "tab" && <>
@@ -920,7 +922,7 @@ export default function App() {
         {shop && data?.custom === "query_heatmap" && data.key === tab && <QueryHeatmap key={`${shop}:${effectiveNm}`} shop={shop} nm={effectiveNm} />}
         {shop && data?.custom === "jam_deep" && data.key === tab && <JamDeep key={`${shop}:${data.jam_deep?.nm_id}:${data.jam_deep?.from}:${data.jam_deep?.to}`} shop={shop} data={data} />}
         {shop && data?.custom === "prices" && data.key === tab && <PriceLab shop={shop} />}
-        {shop && data?.custom === "competitors" && data.key === tab && <Competitors shop={shop} />}
+        {shop && data?.custom === "competitors" && data.key === tab && <Competitors shop={shop} from={from} to={to} />}
         {shop && data?.custom === "insights" && data.key === tab && <Insights shop={shop} staff={staffSel} />}
         {shop && data?.custom === "planning" && data.key === tab && <Planning shop={shop} />}
         {shop && data?.custom === "exclusions" && data.key === tab && <Exclusions shop={shop} />}

@@ -5,20 +5,26 @@ const base=process.argv[2],deps=path.join(base,'web/frontend/node_modules');
 const React=require(path.join(deps,'react')),{createRoot}=require(path.join(deps,'react-dom/client'));
 const {flushSync}=require(path.join(deps,'react-dom')),ts=require(path.join(deps,'typescript'));
 const posts=[],copies=[],history=[];
-const http={post:(url,body)=>new Promise((resolve,reject)=>posts.push({url,body,resolve,reject}))};
+const http={post:(url,body)=>new Promise((resolve,reject)=>posts.push({url,body:JSON.parse(JSON.stringify(body)),resolve,reject}))};
 Object.defineProperty(global,'navigator',{value:{clipboard:{writeText:async s=>copies.push(s)}},configurable:true});
 window.location={hash:'#'+'a'.repeat(43)};
 window.history={replaceState:(a,b,url)=>history.push(url)};
-const source=fs.readFileSync(path.join(base,'web/frontend/src/PasswordReset.tsx'),'utf8');
-const js=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
-const mod={exports:{}};
-new Function('require','module','exports',js)(name=>{
-  if(name==='react')return React;
-  if(name==='react/jsx-runtime')return require(path.join(deps,'react/jsx-runtime'));
-  if(name==='./api')return {http};
-  throw Error(name);
-},mod,mod.exports);
-const {PasswordResetControl:Control,PasswordResetPage:Page}=mod.exports;
+function loadComponent(file,extra={}) {
+  const source=fs.readFileSync(path.join(base,'web/frontend/src',file),'utf8');
+  const js=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
+  const mod={exports:{}};
+  new Function('require','module','exports',js)(name=>{
+    if(name==='react')return React;
+    if(name==='react/jsx-runtime')return require(path.join(deps,'react/jsx-runtime'));
+    if(name==='./api')return {http,api:{invites:async()=>[]}};
+    if(name in extra)return extra[name];
+    throw Error(name);
+  },mod,mod.exports);
+  return mod.exports;
+}
+const recovery=loadComponent('PasswordReset.tsx');
+const {PasswordResetControl:Control,PasswordResetPage:Page}=recovery;
+const {Members}=loadComponent('Members.tsx',{'./PasswordReset':recovery});
 const tick=()=>new Promise(r=>setTimeout(r,20));
 const walk=n=>[n,...n.childNodes.flatMap(walk)],props=n=>n[Object.keys(n).find(k=>k.startsWith('__reactProps$'))]||{};
 const find=(box,tag,text)=>{const n=walk(box).find(n=>n.tagName===tag&&n.textContent.includes(text));assert.ok(n,tag+': '+text);return n;};
@@ -52,6 +58,27 @@ const link={url:'https://platform.example.org/reset-password#'+'a'.repeat(43),ex
   await click(f.box,'Отправить');assert.equal(posts.at(-1).url,'/api/workspaces/7/members/2/password-reset');
   posts.at(-1).resolve({expires_at:link.expires_at});await tick();
   assert.ok(f.box.textContent.includes('Ссылка отправлена'));assert.ok(!f.box.textContent.includes('Копировать'));f.unmount();
+
+  const employee={id:6,role:'editor',email:'member@example.test',is_active:true,shop_ids:null};
+  const workspace={id:7,roles:{},plans:{},shops:[],members:[employee],can_reset_passwords:true};
+  for(const manual of [false,true]){
+    f=await mount(Members,{w:{...workspace,can_create_reset_link:manual},reload:()=>{}});
+    await click(f.box,'Сбросить');
+    assert.equal(f.box.textContent.includes('Создать ссылку для передачи'),manual);
+    await click(f.box,'Отправить в Telegram');
+    assert.equal(posts.at(-1).url,'/api/workspaces/7/members/6/password-reset');
+    posts.at(-1).reject(Error('Telegram не привязан'));await tick();
+    if(manual){
+      await click(f.box,'Создать ссылку для передачи');
+      assert.equal(posts.at(-1).url,'/api/admin/users/6/password-reset');
+      assert.deepEqual(posts.at(-1).body,{delivery:'manual',confirm_email:employee.email,workspace_id:7});
+      posts.at(-1).resolve(link);await tick();
+      navigator.clipboard.writeText=async value=>copies.push(value);
+      await click(f.box,'Копировать ссылку');assert.equal(copies.at(-1),link.url);
+      assert.ok(walk(f.box).some(n=>n.tagName==='INPUT'&&props(n).value===link.url));
+    }
+    f.unmount();
+  }
 
   f=await mount(Control,{id:2,email:'member@example.test',manual:true});
   await click(f.box,'Сбросить');await click(f.box,'Создать ссылку');const pending=posts.at(-1);f.unmount();

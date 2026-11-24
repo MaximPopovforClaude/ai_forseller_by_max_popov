@@ -445,14 +445,25 @@ class DirtyRegressions(unittest.TestCase):
 
     def test_rnp_plan_refreshes_when_tax_or_aggregate_version_changes(self):
         class PlanDB:
-            def execute(self, *args): return Rows([{'t': 'unchanged-plan-cells'}])
+            selected = 0
+
+            def execute(self, query, params):
+                if 'FROM shop_settings' in query:
+                    return Rows([{'value': self.selected}])
+                if 'max(updated_at)' in query:
+                    return Rows([{'t': 'unchanged-plan-cells'}])
+                raise AssertionError(query)
+
+        db = PlanDB()
         shop, month = 989878, date(2026, 10, 1)
         rnp._PLAN.pop((shop, month), None)
-        with patch.object(tabcache, 'version', side_effect=['before-tax-edit', 'after-tax-edit']), \
-             patch.object(rnp, '_plan', side_effect=[{'profit': 500}, {'profit': 375}]) as calc:
-            self.assertEqual(rnp.plan(PlanDB(), shop, month, {}, 1), {'profit': 500})
-            self.assertEqual(rnp.plan(PlanDB(), shop, month, {}, 1), {'profit': 375})
-        self.assertEqual(calc.call_count, 2)
+        with patch.object(tabcache, 'version', side_effect=['before-tax-edit', 'after-tax-edit', 'after-tax-edit']), \
+             patch.object(rnp, '_plan', side_effect=[{'profit': 500}, {'profit': 375}, {'profit': 320}]) as calc:
+            self.assertEqual(rnp.plan(db, shop, month, {}, 1), {'profit': 500})
+            self.assertEqual(rnp.plan(db, shop, month, {}, 1), {'profit': 375})
+            db.selected = 2
+            self.assertEqual(rnp.plan(db, shop, month, {}, 1), {'profit': 320})
+        self.assertEqual(calc.call_count, 3)
         rnp._PLAN.pop((shop, month), None)
 
     def test_recent_manual_edit_keeps_collector_correction_window(self):

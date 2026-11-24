@@ -40,6 +40,8 @@ def calculation_version(tab: str, data_version: str) -> str:
         version += '|svodwb-calendar-tax:20261117-1'
     if tab in {'actions_board_data', 'actions_board_charts', 'actions_board_ads'}:
         version += '|actions-prepared:20261116-1'
+    if tab == 'actions_board_data':
+        version += '|keyword-evidence:1|spp-days:1'
     if tab in ORDER_SOURCE_TABS:
         version += "|wb-dashboard-funnel-finance:20261114-2"
     if tab in {"oz_dash", "v2_day", "v2_week", "v2_month", "home"}:

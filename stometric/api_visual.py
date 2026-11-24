@@ -95,7 +95,7 @@ def _state(c, u, shop_id: int, pid: int) -> dict:
              "can_review": b["state"] == "pending" and (u["id"] in (b["reviewers"] or []) or auth.can(auth.shop_role(c, u, shop_id), "admin"))}
     return jsonable_encoder({
         "project": {k: p[k] for k in ("id", "nm_id", "title", "description", "main_key", "passport_model", "passport_guess", "competitors",
-                                       "answers", "goals", "note", "updated_at")},
+                                       "answers", "goals", "note", "updated_at", "source_mode", "source_ids")},
         "vendor_code": (c.execute("SELECT vendor_code FROM nomenclature WHERE account_id=%s AND nm_id=%s", (shop_id, p["nm_id"])).fetchone() or {}).get("vendor_code")
         if p["nm_id"] else None,
         "sources": visual.files(c, pid, "source"), "passport": pas, "passports": visual.passports(c, shop_id),
@@ -111,6 +111,28 @@ def _state(c, u, shop_id: int, pid: int) -> dict:
 def vis_get(shop_id: int, pid: int, u=Depends(current_user), c=Depends(conn)):
     _shop(c, u, shop_id, "viewer")
     return _state(c, u, shop_id, pid)
+
+
+class SourcePolicy(BaseModel):
+    mode: str
+    ids: list[int] = []
+
+
+@router.put("/api/shops/{shop_id}/visual/{pid}/source_policy")
+def source_policy(shop_id:int,pid:int,body:SourcePolicy,u=Depends(current_user),c=Depends(conn)):
+    _shop(c,u,shop_id,"editor")
+    _err(visual.project,c,shop_id,pid)
+    if body.mode not in ("uploaded","selected"):
+        raise HTTPException(400,"Выберите режим исходников")
+    ids = sorted(set(body.ids)) if body.mode=="selected" else []
+    if set(ids) - {r["id"] for r in visual.files(c,pid)}:
+        raise HTTPException(400,"Выберите исходники из этого проекта")
+    c.execute("SELECT id FROM vis_projects WHERE id=%s FOR UPDATE",(pid,))
+    if c.execute("SELECT 1 FROM vis_video_projects WHERE project_id=%s AND state IN ('running','preparing')",(pid,)).fetchone():
+        raise HTTPException(409,"Дождитесь завершения текущего видео")
+    c.execute("UPDATE vis_projects SET source_mode=%s,source_ids=%s,updated_at=now() WHERE id=%s",(body.mode,ids,pid))
+    c.commit()
+    return _state(c,u,shop_id,pid)
 
 
 class EditIn(BaseModel):

@@ -13,10 +13,29 @@
     else resolve(r);
   }));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Only preflight reads have a local deadline. Never repeat a report request on timeout.
+  async function preflight(message) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Плагин не ответил при проверке подключения. Перезагрузите расширение и обновите вкладку WB.")), 25000);
+    });
+    try { return await Promise.race([send(message), deadline]); }
+    finally { clearTimeout(timer); }
+  }
   const diag = [];
   const note = (step, x) => diag.push({ t: new Date().toISOString(), method: "DIAG", url: step, body: x });
 
-  function toast(text, bad) {
+  let notice = null, manualRequested = false;
+  const checking = "Проверяю подключение плагина…";
+  function toast(text, bad = false) {
+    notice = {text, bad};
+    if (!document.body) {
+      const pending = notice;
+      document.addEventListener("DOMContentLoaded", () => {
+        if (notice === pending) toast(text, bad);
+      }, {once: true});
+      return;
+    }
     let d = document.getElementById("mc100-toast");
     if (!d) {
       d = document.createElement("div");
@@ -120,17 +139,25 @@
     throw new Error(`скачивание файла: ${r.status ? "WB вернул HTTP " + r.status : "нет связи с WB"}. Повторите позже`);
   }
 
-  async function collect(force) {
-    const k = supplier = supplierKey();
-    await send({type: "seller_context", supplier});
+  async function collect() {
+    const k = supplier;
     const store = await chrome.storage.local.get(["token", "entry_auto", "entry_map", "entry_last"]);
-    if (!store.token) return;
-    if (store.entry_auto === false && !force) return;
+    if (!store.token) {
+      if (manualRequested) toast("Плагин не подключён. Введите код из seller-analytics в окне плагина и нажмите «Подключить».", true);
+      return;
+    }
+    if (store.entry_auto === false && !manualRequested) return;
     const last = (store.entry_last || {})[k] || 0;
-    if (!force && Date.now() - last < EVERY_MIN * 60000) return;
+    if (!manualRequested && Date.now() - last < EVERY_MIN * 60000) return;
+    checkSupplier();
+    const context = await preflight({type: "seller_context", supplier});
+    if (!context.ok) throw new Error("Не удалось подключиться к вкладке WB. Обновите страницу кабинета и повторите.");
     const map = store.entry_map || {};
-    const have = await send({ type: "api", path: "/api/plugin/entry_days" });
+    if (manualRequested) toast("Проверяю, за какие дни в seller-analytics уже есть отчёты…");
+    const have = await preflight({ type: "api", path: "/api/plugin/entry_days" });
+    checkSupplier();
     if (!have.ok) { toast((have.data && have.data.detail) || "нет связи с seller-analytics", true); return; }
+    if (!have.data?.days || typeof have.data.days !== "object") throw new Error("seller-analytics не вернул список загруженных дней. Повторите позже.");
     const shop = k === "default" ? null : map[k];
     const got = new Set(shop ? (have.data.days[shop] || []) : []);
     const todo = [];
@@ -140,7 +167,7 @@
     for (const day of expected.slice(0, shop ? BACK_DAYS : 1)) {
       if (!got.has(day)) todo.push(day);
     }
-    if (!todo.length) { await markLast(k); if (force) toast(`точки входа загружены за ${expected[expected.length - 1]} — ${expected[0]} (магазин ${shop}); готовность ИИ-разбора проверяется отдельно`); return; }
+    if (!todo.length) { await markLast(k); if (manualRequested) toast(`точки входа загружены за ${expected[expected.length - 1]} — ${expected[0]} (магазин ${shop}); готовность ИИ-разбора проверяется отдельно`); return; }
     if (!(await loadAuth())) {
       toast(AUTH_HELP, true);
       return;
@@ -176,19 +203,49 @@
   async function run(force) {
     if (running) return;
     running = true; diag.length = 0;
-    try { await collect(force); }
+    manualRequested = force; notice = null;
+    supplier = supplierKey();
+    try {
+      if (force) toast(checking);
+      if (!force && typeof navigator !== "undefined" && navigator.locks?.request) {
+        await navigator.locks.request("seller-analytics-entry-" + supplier, {ifAvailable:true}, async lock => {
+          if (lock) await collect();
+        });
+      } else {
+        await collect();
+      }
+    }
     catch (e) { toast(e.message || "Не удалось скачать отчёты. Повторите позже", true); }
     finally {
       try {
         if (diag.length) await send({type: "api", path: "/api/plugin/trace", method: "POST",
-          body: {page: "diag:entry v0.2.8", items: diag.splice(0)}});
+          body: {page: "diag:entry v0.2.10", items: diag.splice(0)}});
       } catch { /* diagnostics must not prevent the next manual attempt */ }
       running = false; AUTH = {}; revision = "";
     }
   }
 
   chrome.runtime.onMessage.addListener((m, _s, reply) => {
-    if (m.type === "entry_now") { const busy = running; void run(true); reply({ ok: true, busy }); }
+    if (m.type === "entry_auto_tick") {
+      void run(false);
+      reply({ok: true});
+      return;
+    }
+    if (m.type !== "entry_now" && m.type !== "entry_status") return;
+    const busy = running;
+    if (busy && supplier !== supplierKey()) {
+      reply({ok: false, running: false, bad: true, text: "Сменился кабинет WB. Обновите вкладку и повторите."});
+      return;
+    }
+    if (m.type === "entry_now") {
+      if (busy) {
+        manualRequested = true;
+        toast(notice?.text || checking, notice?.bad);
+      } else {
+        void run(true);
+      }
+    }
+    reply({ok: true, busy, running, ...(supplier === supplierKey() ? notice : null)});
   });
   // Register the document before WB's first API request; no DOM work at document_start.
   void send({type: "seller_context", supplier: supplierKey()}).catch(() => {});

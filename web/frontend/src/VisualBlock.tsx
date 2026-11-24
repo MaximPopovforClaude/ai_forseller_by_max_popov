@@ -1,3 +1,4 @@
+import { ProductVideo } from "./ProductVideo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, http, type Article } from "./api";
 import { copyCell } from "./copy";
@@ -21,13 +22,13 @@ type BriefData = { header?: Record<string, string | string[]>; first_slides?: Fi
 type Brief = { id: number; version: number; state: "draft" | "pending" | "approved" | "returned"; data: BriefData; review_comment: string | null;
   reviewers_names: string[]; reviewed_by_name: string; can_review: boolean; updated_at: string };
 type Ver = { id: number; version: number; state: string; kind: string; updated_at: string; slides: number };
-type FileRow = { id: number; name: string; size: number; origin: string | null; meta: { w?: number; h?: number } };
+type FileRow = { id: number; name: string; size: number; origin: string | null; meta: { w?: number; h?: number; uploaded?:boolean } };
 type Pass = { id: number; name: string; models: { name: string }[] | null; state: string | null; used: number };
 type St = {
   project: { id: number; nm_id: number | null; title: string; description: string; main_key: string | null; passport_model: string | null;
     passport_guess: { model?: string; why?: string } | null; competitors: { items?: Comp[]; summary?: Summary; main_key?: string; manual?: number[] };
     answers: Record<string, QA[] | string[] | string> & { pains?: string[] }; goals: { goals?: Goal[]; funnels?: Funnel[]; first_variants?: FirstVar[]; first_n?: number };
-    note: string | null };
+    note: string | null; source_mode?:string; source_ids?:number[] };
   vendor_code: string | null; sources: FileRow[]; passport: { id: number; name: string; models: string[]; state: string | null; specs: string | null } | null;
   passports: Pass[]; jobs: Record<string, Job>; brief: Brief | null; versions: Ver[]; questions: { groups: Record<string, string>; q: Record<string, string[]> };
   can_edit: boolean; ai: boolean; will_review: string[]; render_models: RenderModel[];
@@ -41,12 +42,25 @@ const BST: Record<string, string> = { draft: "черновик", pending: "⏳ �
 const dt = (s: string) => new Date(s).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
 const lines = (s: string) => s.split("\n").map((x) => x.trim()).filter(Boolean);
 
-export function VisualBlock({ shop }: { shop: number }) {
+function VideoGallery({shop,onBack}:{shop:number;onBack:()=>void}) {
+  type Item={id:number;kind:"cover"|"main"|"final";revision:number;saved_at:string;nm_id:number|null;title:string;vendor_code:string|null};
+  const [rows,setRows]=useState<Item[]|null>(null), [error,setError]=useState("");
+  const url="/api/shops/"+shop+"/visual_videos";
+  useEffect(()=>{let live=true; http.get<{rows:Item[]}>(url).then(r=>{if(live)setRows(r.rows);})
+    .catch(e=>{if(live)setError(e.message);});return ()=>{live=false;};},[url]);
+  return <section><button className="link" onClick={onBack}>‹ к товарам</button><h2>База видео</h2>
+    {error?<p className="err">{error}</p>:!rows?<p>Загружаю видео…</p>:!rows.length?<p>Здесь появятся видео, сохранённые из проектов товаров.</p>:
+    <div className="video-library">{rows.map(r=><article className="acc-box" key={r.id}><b>{r.vendor_code || r.title} · {r.nm_id}</b>
+      <p>{{cover:"Видеообложка",main:"Основное видео",final:"Итоговый ролик"}[r.kind]} · версия {r.revision} · {dt(r.saved_at)}</p>
+      <video controls preload="none" src={url+"/"+r.id}/><a href={url+"/"+r.id+"?download=true"} download>Скачать MP4</a></article>)}</div>}</section>;
+}
+
+export function VisualBlock({ shop, videoEnabled=true }: { shop: number; videoEnabled?:boolean }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [pend, setPend] = useState(0);
   const [canEdit, setCanEdit] = useState(false);
   const [pid, setPid] = useState<number | null>(null);
-  const [view, setView] = useState<"list" | "new" | "base" | "brand" | "gallery">("list");
+  const [view, setView] = useState<"list" | "new" | "base" | "brand" | "gallery" | "videos">("list");
   const [err, setErr] = useState("");
   const load = () => http.get<{ rows: Row[]; pending: number; can_edit: boolean }>(`/api/shops/${shop}/visual`)
     .then((r) => { setRows(r.rows); setPend(r.pending); setCanEdit(r.can_edit); }).catch((e) => setErr(e.message));
@@ -55,16 +69,18 @@ export function VisualBlock({ shop }: { shop: number }) {
     const go = (e: Event) => setPid((e as CustomEvent<number>).detail);
     window.addEventListener("ais:vis-open", go); return () => window.removeEventListener("ais:vis-open", go);
   }, []);
-  if (pid) return <Project key={pid} shop={shop} pid={pid} onBack={() => { setPid(null); load(); }} />;
+  if (pid) return <Project videoEnabled={videoEnabled} key={pid} shop={shop} pid={pid} onBack={() => { setPid(null); load(); }} />;
   if (view === "new") return <NewProject shop={shop} onBack={() => setView("list")} onDone={(id) => { setView("list"); setPid(id); }} />;
   if (view === "base") return <Base shop={shop} onBack={() => setView("list")} onOpen={setPid} />;
   if (view === "brand") return <Brand shop={shop} onBack={() => setView("list")} />;
+  if (view === "videos" && videoEnabled) return <VideoGallery key={shop} shop={shop} onBack={()=>setView("list")} />;
   if (view === "gallery") return <Gallery shop={shop} onBack={() => setView("list")} onOpen={setPid} />;
   return (
     <div className="cards">
       <div className="rv-head"><h2>🎨 Визуал</h2>
         {canEdit && <button className="pri" onClick={() => setView("new")}>＋ Новый товар</button>}
         <button className="link" onClick={() => setView("gallery")}>🖼 База фото</button>
+        {videoEnabled && <button className="link" onClick={()=>setView("videos")}>База видео</button>}
         <button className="link" onClick={() => setView("base")}>📚 База ТЗ{pend ? ` (на согласовании: ${pend})` : ""}</button>
         <button className="link" onClick={() => setView("brand")}>🎨 Стиль бренда и паспорта</button></div>
       <div className="hint">Слайды карточки по регламенту инфографики: исходники и паспорт → разбор слайдов конкурентов → ответы на вопросы о товаре и ЦА →
@@ -115,7 +131,7 @@ function NewProject({ shop, onBack, onDone }: { shop: number; onBack: () => void
   );
 }
 
-function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () => void }) {
+function Project({ shop, pid, onBack, videoEnabled }: { shop: number; pid: number; onBack: () => void; videoEnabled:boolean }) {
   const paymentPending = useRef(false);
   const [s, setS] = useState<St | null>(null);
   const [err, setErr] = useState("");
@@ -126,7 +142,7 @@ function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () 
   const [firstN, setFirstN] = useState(3);
   const [autoMods, setAutoMods] = useRenderSelection(`${shop}/${pid}`, s?.render_models);
   const [autoScope, setAutoScope] = useState<"all" | "first">("all");
-  const [tab, setTab] = useState<"src" | "comp" | "qa" | "goals" | "brief" | "render" | "photos" | "retouch">("src");
+  const [tab, setTab] = useState<"src" | "comp" | "qa" | "goals" | "brief" | "render" | "photos" | "retouch" | "video">("src");
   const url = `/api/shops/${shop}/visual/${pid}`;
   const load = () => http.get<St>(url).then(setS).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, [url]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -142,16 +158,25 @@ function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () 
   const ok = (m: string) => { setMsg(m); setErr(""); paymentPending.current = false; setBusy(false); setTimeout(() => setMsg(""), 4000); };
   const edit = (b: Record<string, unknown>) => http.put<St>(url, b).then(setS).catch(fail);
   const run = (steps: string[]) => { setErr(""); http.post<St>(`${url}/run`, { steps, first_n: firstN }).then(setS).catch(fail); };
+  const allowedFiles = s.sources.filter(f=>p.source_mode==="selected"?p.source_ids?.includes(f.id):
+    p.source_mode==="uploaded"?(f.origin==="загрузка" || f.meta?.uploaded):true);
+  const changePolicy = async(mode:string,ids:number[])=>{
+    setBusy(true);
+    try {setS(await http.put<St>(url+"/source_policy",{mode,ids}));}
+    catch(e){fail(e as Error);} finally {setBusy(false);}
+  };
   const ALL = ["competitors", "answers", "goals", "brief"];
-  const runDraw = async () => {
+  const runDraw = async (direct=false) => {
     if (paymentPending.current) return;
     paymentPending.current = true; setBusy(true); setErr("");
     try {
-      const e = await http.post<RenderEstimate>(`${url}/render/estimate`, { models: autoMods, edit_n: 1 });
-      const price = estimateText(e);
-      const what = autoScope === "first" ? `${firstN} вариантов первого слайда` : `${firstN} вариантов первого слайда + все слайды ТЗ (обычно 10–15)`;
-      if (!window.confirm(`Пройти все шаги, считать ТЗ согласованным и сразу нарисовать: ${what} — по 1 картинке на каждую нейросеть.\n`
-        + `Цена одной картинки: ${price}.\nЗапустить?`)) return;
+      if (!direct) {
+        const e = await http.post<RenderEstimate>(`${url}/render/estimate`, { models: autoMods, edit_n: 1 });
+        const price = estimateText(e);
+        const what = autoScope === "first" ? `${firstN} вариантов первого слайда` : `${firstN} вариантов первого слайда + все слайды ТЗ (обычно 10–15)`;
+        if (!window.confirm(`Пройти все шаги, считать ТЗ согласованным и сразу нарисовать: ${what} — по 1 картинке на каждую нейросеть.\n`
+          + `Цена одной картинки: ${price}.\nЗапустить?`)) return;
+      }
       setS(await http.post<St>(`${url}/run`, { steps: ALL, first_n: firstN, render_models: autoMods, render_scope: autoScope }));
     } catch (e) { fail(e as Error); } finally { paymentPending.current = false; setBusy(false); }
   };
@@ -178,6 +203,7 @@ function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () 
       ? `⏳ ${j.summary || "работаю…"}${j.summary !== "в очереди" && min != null ? ` · ${min} мин` : ""}` : j.state === "error" ? `❌ ${j.error}` : `✅ ${j.summary || ""}`}</span>; };
   const tabs: [typeof tab, string][] = [["src", "0. Исходники и паспорт"], ["comp", "1. Конкуренты"], ["qa", "2. Товар и ЦА"], ["goals", "3. Цели и воронки"],
     ["brief", "4. ТЗ"], ["render", "5. Отрисовка"], ["photos", "6. База фото"], ["retouch", "7. Доработка фото"]];
+  if (videoEnabled) tabs.push(["video","Видео"]);
   return (
     <div className="cards vis">
       <div className="rv-head"><button className="link" onClick={onBack}>‹ к товарам</button>
@@ -187,6 +213,17 @@ function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () 
           <a href={`https://www.wildberries.ru/catalog/${p.nm_id}/detail.aspx`} target="_blank" rel="noreferrer">на WB ↗</a></>}</div>
       {err && <div className="err" style={{ whiteSpace: "pre-wrap" }}>{err}</div>}
       {msg && <div className="ok">{msg}</div>}
+      {s.can_edit && ["src","brief","render","video"].includes(tab) && p.source_mode && <fieldset disabled={busy || running}>
+        <legend>Фото для отрисовки слайдов и видео</legend>
+        <select aria-label="Какие исходники использовать" value={p.source_mode} onChange={e=>changePolicy(e.target.value,p.source_ids||[])}>
+          {p.source_mode==="legacy" && <option value="legacy">Исходники прежнего проекта</option>}
+          <option value="uploaded">Только загруженные мной фото</option><option value="selected">Только выбранные исходники</option>
+        </select>
+        {p.source_mode==="selected" && s.sources.map(f=><label key={f.id}><input type="checkbox" checked={p.source_ids?.includes(f.id)||false}
+          onChange={e=>changePolicy("selected",e.target.checked?[...(p.source_ids||[]),f.id]:(p.source_ids||[]).filter(x=>x!==f.id))}/>
+          <img src={`/api/shops/${shop}/visual_file/${f.id}?thumb=1`} width="36" alt=""/> {f.name}</label>)}
+        {p.source_mode!=="legacy" && !allowedFiles.length && <span> Загрузите фото или отметьте исходники проекта.</span>}
+      </fieldset>}
       <div className="acc-box vis-run">
         <b>Нейросеть</b>{" "}
         {s.can_edit && s.ai && <>
@@ -195,7 +232,8 @@ function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () 
           <button className="pri" disabled={running || busy} onClick={() => run(ALL)}>
             {running ? "⏳ работаю… (каждый шаг 1-5 минут)" : "▶ Все шаги до отрисовки: конкуренты → вопросы → цели → ТЗ"}</button>
           {!running && <div className="rnp-bar vis-auto">
-            <button className="pri" disabled={busy || !modelsReady(s.render_models, autoMods)} onClick={runDraw}>🚀 Все шаги + отрисовка</button>
+            <button className="pri" disabled={busy || !modelsReady(s.render_models, autoMods)} onClick={()=>runDraw()}>🚀 Все шаги + отрисовка</button>
+            <button disabled={busy || !modelsReady(s.render_models,autoMods)} onClick={()=>runDraw(true)}>Все шаги + отрисовка без согласования цены</button>
             <RenderModels models={s.render_models} value={autoMods} onChange={setAutoMods} disabled={busy} />
             <select value={autoScope} onChange={(e) => setAutoScope(e.target.value as "all" | "first")}>
               <option value="all">все слайды</option><option value="first">только первый слайд</option></select>
@@ -259,6 +297,7 @@ function Project({ shop, pid, onBack }: { shop: number; pid: number; onBack: () 
       {tab === "qa" && <Answers s={s} edit={edit} run={run} running={running} />}
       {tab === "goals" && <Goals s={s} edit={edit} run={run} running={running} />}
       {tab === "brief" && <BriefView shop={shop} s={s} setS={setS} url={url} run={run} running={running} fail={fail} ok={ok} toRender={() => setTab("render")} />}
+      {tab === "video" && videoEnabled && <ProductVideo key={url} url={url+"/video"} shop={shop} canEdit={s.can_edit} ai={s.ai} nm={!p.source_mode || p.source_mode==="legacy"?p.nm_id:null} sources={allowedFiles} />}
       {tab === "render" && <Render shop={shop} url={url} />}
       {tab === "photos" && <Photos shop={shop} s={s} url={url} />}
       {tab === "retouch" && <Retouch shop={shop} s={s} url={url} />}
@@ -391,6 +430,17 @@ function BriefView({ shop, s, setS, url, run, running, fail, ok, toRender }: { s
   const h = cur?.header || {};
   return (<>
     <div className="acc-box"><b>4. ТЗ на отрисовку</b>{" "}
+      {s.can_edit && <label>Загрузить своё ТЗ (.txt, один слайд или разделы «Слайд 1», «Слайд 2»)
+        <input aria-label="Файл ТЗ слайдов" type="file" accept=".txt,text/plain" disabled={running} onChange={async e=>{
+          const f=e.target.files?.[0]; e.target.value=""; if(!f)return;
+          try {
+            if(f.size>200000)throw new Error("Файл ТЗ больше 200 КБ");
+            const slides=(await f.text()).split(/^\s*Слайд\s+\d+\s*[:.\-–—]?\s*/gim).map(x=>x.trim()).filter(Boolean);
+            if(!slides.length || slides.length>30 || slides.some(x=>x.length>5000))throw new Error("Нужно 1–30 слайдов, до 5000 знаков на слайд");
+            const data={header:{},first_slides:[{variant:1,prompt:slides[0],composition:slides[0]}],slides:slides.slice(1).map(prompt=>({prompt,composition:prompt}))};
+            setS(await http.put<St>(url+"/brief",{data}));setD(null);ok("ТЗ из файла сохранено");
+          }catch(e){fail(e as Error);}
+        }}/></label>}
       {s.can_edit && s.ai && <button disabled={running} onClick={() => run(["brief"])}>{b ? "🔄 Собрать новую версию" : "✨ Собрать ТЗ"}</button>}
       {b && <> <span className="hint">версия {b.version} · {BST[b.state]} · {dt(b.updated_at)}</span>{" "}
         <a href={`/api/shops/${shop}/visual_brief/${b.id}/zip`}>⬇️ Скачать для дизайнера (ТЗ + исходники, архив)</a>{" "}
@@ -563,7 +613,7 @@ function Render({ shop, url }: { shop: number; url: string }) {
   const estimate = async () => { if (paymentPending.current) return; paymentPending.current = true; setBusy(true); setErr(""); setEst(null);
     try { const quote = await http.post<RenderEstimate>(`${url}/render/estimate`, { slots: picked, models: mods, per });
       setEst({ key: quoteKey, quote }); } catch (e) { fail(e as Error); } finally { paymentPending.current = false; setBusy(false); } };
-  const draw = () => { if (paymentPending.current || est?.key !== quoteKey) return; paymentPending.current = true; setBusy(true); setErr(""); http.post(`${url}/render`, { slots: picked, models: mods, per })
+  const draw = (direct=false) => { if (paymentPending.current || (!direct && est?.key !== quoteKey)) return; paymentPending.current = true; setBusy(true); setErr(""); http.post(`${url}/render`, { slots: picked, models: mods, per })
     .then(() => { setMsg("Рисую — картинки появятся ниже по мере готовности (1–3 минуты каждая)"); setEst(null); paymentPending.current = false; setBusy(false); load(); }).catch(fail); };
   const doEdit = async () => { if (paymentPending.current) return; paymentPending.current = true; setBusy(true); setErr("");
     try { if (!await confirmRetouch(url, mods, sel.length)) return;
@@ -600,8 +650,9 @@ function Render({ shop, url }: { shop: number; url: string }) {
         {live && <button className="danger" disabled={busy} onClick={() => { if (window.confirm("Остановить отрисовку? Картинки в очереди и в работе будут отменены (уже начатые запросы могут быть оплачены у выбранного провайдера)."))
           http.post<{ stopped: number }>(`${url}/render/stop`).then((x) => { setMsg(`Остановлено: ${x.stopped}`); load(); }).catch(fail); }}>⏹ Остановить отрисовку</button>}{" "}
         <button disabled={busy || !approved || !picked.length || !modelsReady(r.models, mods)} onClick={estimate}>💰 Сколько стоит</button>{" "}
+        <button disabled={busy || !approved || !picked.length || !modelsReady(r.models, mods)} onClick={()=>draw(true)}>Отрисовать без согласования цены</button>
         {est?.key === quoteKey && <><div className="hint" style={{ whiteSpace: "pre-wrap" }}>{estimateText(est.quote)}</div>
-          <button className="pri" disabled={busy} onClick={draw}>🎨 Рисовать {picked.length * mods.length * per} картинок</button></>}
+          <button className="pri" disabled={busy} onClick={()=>draw()}>🎨 Рисовать {picked.length * mods.length * per} картинок</button></>}
       </>}
     </div>
     {allReady.length > 0 && r.can_edit && <div className="rnp-bar">

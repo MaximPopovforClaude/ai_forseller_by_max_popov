@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "AI-100metric by Max Popov · WB",
-  "version": "0.2.9",
+  "version": "0.2.12",
   "minimum_chrome_version": "106",
   "description": "Данные сервиса platform.example.org прямо на Wildberries: полки, наши товары, отчёты из кабинета продавца.",
   "permissions": [
     "storage",
+    "alarms",
     "webRequest",
     "scripting"
   ],
@@ -26,7 +27,8 @@
         "https://seller.wildberries.ru/*"
       ],
       "js": [
-        "seller.js"
+        "seller.js",
+        "review_points.js"
       ],
       "run_at": "document_start"
     }

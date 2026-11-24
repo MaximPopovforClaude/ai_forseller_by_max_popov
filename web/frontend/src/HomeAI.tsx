@@ -5,10 +5,18 @@ import { reportProgress, reportUncertain, type ReportPending } from "./homeAiWai
 type Sec = { section: string; title: string; body: string; source: string; model: string | null; created_at: string; day: string; kind: "day" | "week" };
 const ICON: Record<string, string> = { day: "📅", money: "💸", cabinet: "🧰", competitors: "⚔️", niche: "📰", search: "🔎" };
 
+const sectionNames: Record<string, string> = { day: "Главное за вчера", money: "Где теряем деньги", cabinet: "Ошибки кабинета", competitors: "Конкуренты", niche: "Ниша", search: "Поиск" };
+const errorNames: Record<string, string> = {
+  wildbox_access: "Wildbox отклонил доступ", wildbox_limit: "достигнут лимит Wildbox",
+  wildbox_network: "не удалось получить ответ Wildbox", wildbox_response: "Wildbox вернул ошибку ответа",
+  market_format: "формат рыночных данных отличается от ожидаемого",
+  market_data_error: "не удалось подготовить рыночные данные", model_failed: "не удалось сформировать текст", unknown: "причина не записана",
+};
+
 /** ИИ-сводка на главной: «Главное за вчера» (каждый день) и итоги недели — деньги, ошибки, конкуренты, ниша (по понедельникам). */
 export function HomeAI({ shop }: { shop: number }) {
   type Cmp = { id: number; period_from: string | null; period_to: string | null; ai_text: string; cards: string[] };
-  type Rep = { day: string | null; sections: Sec[]; has_key: boolean; can_build: boolean; compare: Cmp | null; building?: boolean; expected_sections?: string[]; ai_reason?: string | null };
+  type Rep = { day: string | null; sections: Sec[]; has_key: boolean; can_build: boolean; compare: Cmp | null; building?: boolean; section_errors?: Record<string, string>; expected_sections?: string[]; ai_reason?: string | null };
   const [r, setR] = useState<Rep | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [msg, setMsg] = useState("");
@@ -115,8 +123,12 @@ export function HomeAI({ shop }: { shop: number }) {
         <a className="link" href={`/compare/${r.compare.id}`}>открыть сравнение →</a>
       </div>);
   })();
-  if (!r.sections.length && cmp) return <div className="ai-home"><div className="ai-h"><b>🤖 Сводка ИИ</b></div><div className="ai-grid">{cmp}</div></div>;
-  if (!r.sections.length) return r.has_key ? <div className="hint">ИИ-сводки ещё нет. {build} {msg}</div>
+  const errors = Object.entries(r.section_errors ?? {});
+  const missing = errors.length > 0 && <div className="hint" role="status">
+    Не обновились {errors.map(([key, reason]) => `«${sectionNames[key] ?? key}» (${errorNames[reason] ?? errorNames.unknown})`).join(", ")}.
+  </div>;
+  if (!r.sections.length && cmp) return <div className="ai-home"><div className="ai-h"><b>🤖 Сводка ИИ</b></div>{missing}<div className="ai-grid">{cmp}</div></div>;
+  if (!r.sections.length) return r.has_key ? <div className="hint">ИИ-сводки ещё нет. {build} {msg}{missing}</div>
     : <div className="hint">🤖 {r.ai_reason || "ИИ-сводка для этого магазина пока недоступна. Проверьте доступ к нейросети в настройках кабинета."}</div>;
   const test = r.sections.some((s) => s.source === "kit-test");
   const dd = (x: string) => new Date(x).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
@@ -126,7 +138,7 @@ export function HomeAI({ shop }: { shop: number }) {
     const long = lines.length > 7 && !open[s.section];
     return (
       <div key={s.section} className="ai-sec">
-        <div className="ai-t">{ICON[s.section]} {s.title}</div>
+        <div className="ai-t">{ICON[s.section]} {s.title}{s.kind === "week" && <small className="hint"> · {dd(s.day)}</small>}</div>
         <div className="ai-b">{(long ? lines.slice(0, 7) : lines).map((l, i) => <p key={i}>{l}</p>)}</div>
         {lines.length > 7 && <button className="link" onClick={() => setOpen((o) => ({ ...o, [s.section]: !o[s.section] }))}>{open[s.section] ? "свернуть" : "читать полностью"}</button>}
       </div>
@@ -135,6 +147,7 @@ export function HomeAI({ shop }: { shop: number }) {
   return (
     <div className="ai-home">
       <div className="ai-h"><b>🤖 Сводка ИИ</b><span className="hint">по данным на {new Date(r.day!).toLocaleDateString("ru-RU")}{test ? " · тестовый вариант" : ""}</span>{build}{msg && <span className="hint">{msg}</span>}</div>
+      {missing}
       {days.length > 0 && <><div className="ai-sub">📅 За день <span className="hint">· {dd(days[0].day)} · обновляется каждое утро</span></div>
         <div className="ai-grid">{days.map(sec)}</div></>}
       {(weeks.length > 0 || cmp) && <><div className="ai-sub">🗓 Итоги недели {weeks[0] && <span className="hint">· неделя по {dd(weeks[0].day)} · обновляется по понедельникам</span>}</div>

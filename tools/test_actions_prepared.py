@@ -94,11 +94,12 @@ class Rules(unittest.TestCase):
         c = Db(); calls = []
         def compute(c, shop, key, params, fn):
             calls.append((shop, key, params)); return fn(c)
-        with patch.object(cache, 'today_msk', return_value=DAY), patch.object(tabcache, 'compute_store', side_effect=compute), \
+        with patch('stometric.keyword_evidence.restore') as capture, patch.object(cache, 'today_msk', return_value=DAY), patch.object(tabcache, 'compute_store', side_effect=compute), \
              patch.object(cache.manager, 'board', return_value=fixture()) as board, \
              patch.object(cache.action_charts, 'get', return_value={'rows': {}}) as charts, \
              patch.object(cache.action_ads, 'read', return_value={}) as metrics:
             cache.precompute(c, 7, 'wb', lambda x: None)
+            capture.assert_called_once_with(c, 7)
             board.assert_called_once_with(c, 7, 60, DAY, ads=True, prices=True)
             charts.assert_called_once_with(c, 7, DAY)
             self.assertEqual([p['days'] for _, k, p in calls if k == cache.ADS], [7, 14, 21, 30])
@@ -115,7 +116,7 @@ class Rules(unittest.TestCase):
             calls.append(key)
             if key == cache.BASE: raise ValueError('synthetic')
             return {'rows': {}}
-        with patch.object(tabcache, 'compute_store', side_effect=compute):
+        with patch('stometric.keyword_evidence.restore'), patch.object(tabcache, 'compute_store', side_effect=compute):
             cache.precompute(c, 7, 'wb', lambda x: None)
         self.assertEqual(calls, [cache.BASE, cache.CHARTS]); c.rollback.assert_called_once(); c.execute.assert_not_called()
 

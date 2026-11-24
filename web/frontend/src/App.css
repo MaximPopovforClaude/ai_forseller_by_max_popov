@@ -778,6 +778,7 @@ a.side-item { text-decoration: none; }
 .kb-item { display: flex; gap: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
 .kb-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .kb-t { font-weight: 600; }
+.kb-inline-image { display:block; max-width: min(100%, 340px); max-height: 310px; object-fit:contain; cursor:zoom-in; }
 .kb-thumb { width: 96px; height: 96px; object-fit: cover; border-radius: 8px; cursor: zoom-in; flex: none; }
 .kb-note { white-space: pre-wrap; }
 .kb-open { max-width: 900px; width: 100%; }
@@ -1019,3 +1020,19 @@ button.mcp-add { align-self: flex-start; height: 32px; border: 1px solid var(--l
 
 .kb-card-slides { max-width: 100%; min-width: 0; overflow-x: auto; margin-top: 10px; }
 .query-heatmap .board-wrap { max-width: 100%; overflow: auto; }
+
+.product-video { display:grid; gap:.8rem; max-width:64rem; }
+.product-video fieldset { border:1px solid var(--line,#81818a66); border-radius:.5rem; padding:.8rem; }
+.product-video fieldset > label { display:inline-flex; flex-wrap:wrap; align-items:center; gap:.4rem; margin:.35rem .8rem .35rem 0; }
+.product-video fieldset > .video-draft,.product-video .video-draft { display:grid; gap:.25rem; }
+.product-video textarea { width:100%; box-sizing:border-box; resize:vertical; font:inherit; }
+.product-video summary { cursor:pointer; padding:.4rem 0; }
+.product-video .video-cover { max-width:10rem; max-height:13rem; object-fit:contain; }
+.video-result { display:grid; gap:.35rem; justify-items:start; }
+.video-result video { max-width:100%; width:18rem; max-height:28rem; background:#121212; }
+
+.video-steps { display:flex; flex-wrap:wrap; gap:.5rem 1.5rem; padding:0 0 0 1.5rem; }
+.video-steps li { padding:.3rem .45rem; }
+.video-steps small { display:block; color:var(--muted); }
+.video-library { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr)); gap:1rem; }
+.video-library video { display:block; width:100%; max-height:22rem; margin:.5rem 0; }

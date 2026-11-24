@@ -20,15 +20,15 @@ export function PasswordResetControl({ id, email, workspace, manual = false }: {
     sending.current = true; setBusy(true); setErr(""); setLink(null); setCopied(false);
     const seq = generation.current;
     try {
-      const result = await http.post<Link>(workspace === undefined ? `/api/admin/users/${id}/password-reset`
-        : `/api/workspaces/${workspace}/members/${id}/password-reset`,
-      workspace === undefined ? { delivery, confirm_email: email } : {});
+      const result = workspace !== undefined && delivery === "telegram"
+        ? await http.post<Link>(`/api/workspaces/${workspace}/members/${id}/password-reset`, {})
+        : await http.post<Link>(`/api/admin/users/${id}/password-reset`, { delivery, confirm_email: email, workspace_id: workspace });
       if (seq === generation.current) setLink(result);
     } catch (e) { if (seq === generation.current) setErr((e as Error).message); }
     finally { sending.current = false; if (seq === generation.current) setBusy(false); }
   };
   if (!open) return <button onClick={() => setOpen(true)}>Сбросить пароль</button>;
-  return <div className="acc-box" style={{ minWidth: 270, maxWidth: 480 }}>
+  return <div className="acc-box" style={{ minWidth: 270, maxWidth: 480, whiteSpace: "normal", overflowWrap: "anywhere" }}>
     <b>Смена пароля: {email}</b>
     <div className="hint">Пользователь сам задаст новый пароль. Ссылка действует 30 минут, один раз.
       Новый запрос отменит предыдущую ссылку восстановления. До смены пароля доступ продолжит работать.</div>

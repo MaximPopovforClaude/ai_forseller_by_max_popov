@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, http, type Article } from "./api";
 
 type CRow = {
@@ -15,12 +15,12 @@ const nf = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 });
 const nf1 = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 const n = (v: number | null | undefined) => (v == null ? "—" : nf.format(v));
 
-export function Competitors({ shop }: { shop: number }) {
+export function Competitors({ shop,from,to }: { shop: number;from?:string;to?:string }) {
   const [arts, setArts] = useState<Article[]>([]);
   const [counts, setCounts] = useState<Record<number, number>>({});
   const [nm, setNm] = useState<number | null>(null);
   const [q, setQ] = useState("");
-  const [period, setPeriod] = useState(30);
+  const [period, setPeriod] = useState(from && to ? 0 : 30);
   const [cmp, setCmp] = useState<Cmp | null>(null);
   const [loading, setLoading] = useState(false);
   const [sug, setSug] = useState<Sug[] | null>(null);
@@ -36,17 +36,19 @@ export function Competitors({ shop }: { shop: number }) {
     loadCounts();
     return () => { live = false; };
   }, [shop]);
+  const serial=useRef(0);
   const load = () => {
+    const req=++serial.current;
     if (!nm) return;
     setLoading(true); setErr("");
-    http.get<Cmp>(`/api/shops/${shop}/competitors/${nm}?period=${period}`).then(setCmp).catch((e) => setErr(e.message)).finally(() => setLoading(false));
+    http.get<Cmp>(`/api/shops/${shop}/competitors/${nm}?${period===0 && from && to?`date_from=${from}&date_to=${to}`:`period=${period}`}`).then(r=>{if(req===serial.current)setCmp(r)}).catch(e=>{if(req===serial.current)setErr(e.message)}).finally(()=>{if(req===serial.current)setLoading(false)});
   };
-  useEffect(() => { setSug(null); load(); }, [nm, period]);
+  useEffect(() => { setSug(null); setCmp(null); load(); return ()=>{serial.current++;}; }, [shop,nm,period,from,to]);
   useEffect(() => {    // Wildbox отвечает по очереди (1 запрос в 10 с) — данные грузятся фоном, переспрашиваем сами
-    if (!cmp?.pending) return;
-    const id = setTimeout(load, 11000);
+    if (!cmp?.pending && !cmp?.error) return;
+    const id = setTimeout(load, cmp.pending?11000:300000);
     return () => clearTimeout(id);
-  }, [cmp]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cmp,shop,nm,period,from,to]);   // eslint-disable-line react-hooks/exhaustive-deps
   const list = useMemo(() => {
     const ql = q.trim().toLowerCase();
     return arts.filter((a) => !ql || `${a.vendor_code} ${a.nm_id} ${a.title}`.toLowerCase().includes(ql))
@@ -78,6 +80,7 @@ export function Competitors({ shop }: { shop: number }) {
         <div className="board-bar">
           <b>{cmp?.vendor_code || nm}</b>
           <select value={period} onChange={(e) => setPeriod(Number(e.target.value))}>
+            {from && to && <option value={0}>Выбранный период</option>}
             {[7, 14, 30, 60, 90].map((d) => <option key={d} value={d}>за {d} дней</option>)}
           </select>
           {cmp?.can_edit && <>
@@ -108,7 +111,7 @@ export function Competitors({ shop }: { shop: number }) {
                     <tr key={r.nm_id} className={r.mine ? "mine" : ""}>
                       <td>{r.image && <img src={r.image} className="thumb big" alt="" loading="lazy" />}</td>
                       <td className="cname"><a href={r.url} target="_blank" rel="noreferrer">{r.nm_id}</a>{r.mine && <span className="badge">наш</span>}
-                        <div>{(r.name || "").slice(0, 60)}</div>{!r.in_wildbox && <div className="hint">нет в базе Wildbox за период</div>}
+                        <div>{(r.name || "").slice(0, 60)}</div>{!r.in_wildbox && <div className="hint">{cmp.error?"Отчёт недоступен":cmp.pending?"Ожидаем отчёт":"Wildbox не вернул артикул за период"}</div>}
                         {r.note && <div className="hint">{r.note}</div>}</td>
                       <td className={"n" + (r.proceeds != null && r.proceeds === best("proceeds") ? " up" : "")}>{n(r.proceeds)}</td>
                       <td className={"n" + (r.orders != null && r.orders === best("orders") ? " up" : "")}>{n(r.orders)}</td>

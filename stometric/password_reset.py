@@ -32,17 +32,16 @@ def lock_users(c, ids):
            WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE""", (sorted(set(ids)),))}
 
 
-def authorize(c, actor, target_id, workspace=None):
+def authorize(c, actor, target_id, workspace=None, *, service_admin=False):
     if actor.get("_mcp") or not actor.get("is_active", True):
         raise HTTPException(403, "Восстановление доступно только пользователям сайта")
     rows = lock_users(c, [actor["id"], target_id])
     me, target = rows.get(actor["id"]), rows.get(target_id)
     if not me or not me["is_active"]:
         raise HTTPException(403, "Нет доступа")
-    if workspace is None:
-        if not me["is_superadmin"]:
-            raise HTTPException(403, "Скопировать ссылку может только владелец сервиса")
-    else:
+    if (service_admin or workspace is None) and not me["is_superadmin"]:
+        raise HTTPException(403, "Скопировать ссылку может только владелец сервиса")
+    if workspace is not None:
         member = c.execute("""SELECT role,shop_ids FROM memberships
                               WHERE workspace_id=%s AND user_id=%s FOR SHARE""",
                            (workspace, me["id"])).fetchone()

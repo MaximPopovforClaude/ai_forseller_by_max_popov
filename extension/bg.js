@@ -200,6 +200,10 @@ async function recStop() {
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
   (async () => {
     await ready;
+    if (m.type === "review_points") {
+      if (!sellerSender(sender)) return reply({ok:false});
+      return reply(await api("/api/plugin/review_points", {method:"POST",body:{states:m.states,observed_at:m.observed_at}}));
+    }
     if (m.type === "api") return reply(await api(m.path, m));
     if (m.type === "upload") {            // файл из кабинета (base64) → seller-analytics
       const bin = Uint8Array.from(atob(m.b64), (ch) => ch.charCodeAt(0));
@@ -246,3 +250,21 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
   })().catch(() => reply({ok: false, status: 0, data: {detail: "Нет связи с плагином или сервисом. Повторите позже."}}));
   return true;
 });
+
+/* A sleeping background tab can suspend its document timers overnight. */
+if (chrome.alarms) {
+  const alarm = "mc-entry-coverage";
+  const ensureAlarm = async () => {
+    if (!await chrome.alarms.get(alarm)) chrome.alarms.create(alarm, {delayInMinutes:1, periodInMinutes:15});
+  };
+  chrome.runtime.onInstalled.addListener(ensureAlarm);
+  chrome.runtime.onStartup.addListener(ensureAlarm);
+  void ensureAlarm();
+  chrome.alarms.onAlarm.addListener(async ({name}) => {
+    if (name !== alarm || (await chrome.storage.local.get("entry_auto")).entry_auto === false) return;
+    const tabs = await chrome.tabs.query({url:"https://seller.wildberries.ru/*"});
+    for (const tab of tabs) {
+      if (tab.id && !tab.discarded) await chrome.tabs.sendMessage(tab.id,{type:"entry_auto_tick"}).catch(()=>{});
+    }
+  });
+}

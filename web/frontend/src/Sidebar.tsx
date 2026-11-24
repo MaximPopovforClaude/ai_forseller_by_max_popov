@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import type { Me, Tab, Workspace } from "./api";
 import { Logo } from "./Logo";
 
-export type Page = "tab" | "account" | "calendar" | "members" | "billing" | "referral" | "admin" | "about" | "service_news" | "reviews" | "questions" | "actions" | "cards" | "seo" | "visual" | "ads" | "total" | "kb" | "ai" | "compare" | "balance";
+export type Page = "tab" | "account" | "calendar" | "members" | "billing" | "referral" | "admin" | "about" | "service_news" | "reviews" | "questions" | "actions" | "cards" | "seo" | "visual" | "ads" | "total" | "kb" | "ai" | "compare" | "balance" | "repricer";
 
 export const navigationGroup = (t: Tab): Tab => ({ ...t, group: t.key === "rnp" ? "Магазин" : t.group === "Version2" ? "Управление" : t.group });
 
@@ -20,10 +20,10 @@ type Props = {
   page: Page; tab: string; onTab: (k: string) => void; onPage: (p: Page) => void;
   theme: "light" | "dark"; onTheme: () => void; onLogout: () => void; onAssistant?: () => void;
   allTabs?: Tab[]; hidden?: string[]; onHidden?: (keys: string[]) => void;
-  compareEnabled?: boolean; balanceEnabled?: boolean; logoutLabel?: string; homeInWork?: boolean;
+  repricerEnabled?: boolean; compareEnabled?: boolean; balanceEnabled?: boolean; logoutLabel?: string; homeInWork?: boolean;
 };
 
-export function Sidebar({ me, ws, open, onToggle, page, tab, onTab, onPage, theme, onTheme, onLogout, onAssistant, allTabs, hidden = [], onHidden, compareEnabled = true, balanceEnabled = true, logoutLabel = 'Выйти', homeInWork = true }: Props) {
+export function Sidebar({ me, ws, open, onToggle, page, tab, onTab, onPage, theme, onTheme, onLogout, onAssistant, allTabs, hidden = [], onHidden, repricerEnabled = false, compareEnabled = true, balanceEnabled = true, logoutLabel = 'Выйти', homeInWork = true }: Props) {
   const [q, setQ] = useState("");
   const [edit, setEdit] = useState(false);       // настройка: какие вкладки показывать
   const hide = (keys: string[], on: boolean) => onHidden?.(on ? [...new Set([...hidden, ...keys])] : hidden.filter((k) => !keys.includes(k)));
@@ -91,6 +91,7 @@ export function Sidebar({ me, ws, open, onToggle, page, tab, onTab, onPage, them
         {item("seo", "🔎", "SEO")}
         {item("visual", "🎨", "Визуал")}
         {item("ads", "📢", "Реклама")}
+        {repricerEnabled && item("repricer", "₽", "Репрайсер")}
         {WORK_TABS.filter((item) => me.tabs.some((t) => t.key === item.key)).map((item) => (
           <button key={item.key} className={"side-item" + (page === "tab" && tab === item.key ? " on" : "")}
             title={item.title} onClick={() => onTab(item.key)}>

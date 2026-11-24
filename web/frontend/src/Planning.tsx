@@ -7,7 +7,7 @@ type Row = { nm_id: number; vendor_code: string; title: string; subject: string;
   method: string | null; method_used: string | null;
   commission: number; logistics: number; ads_share: number; ads_share_src: string; base_qty: number | null; base_price: number | null;
   months: Record<string, MonthVal> };
-type Plan = { base_month: string; months: string[]; metrics: [string, string, string][]; rows: Row[]; total: Record<string, Cell>;
+type Plan = { versions?: {id:number;title:string}[]; selected_id?:number; active_id?:number; base_month: string; months: string[]; metrics: [string, string, string][]; rows: Row[]; total: Record<string, Cell>;
   settings: { horizon: number; fixed_month: number }; tax: { regime: string; rate: number };
   run: { id: number; status: string; progress: Record<string, unknown>; started_at: string; finished_at: string | null } | null;
   can_edit: boolean; wildbox: boolean };
@@ -39,16 +39,16 @@ const BAL: [string, string, number][] = [
   ["equity", "ПАССИВ: собственный капитал", 0], ["loans", "Кредиты и займы", 1], ["invest", "Инвестиции (привлечённые)", 1],
   ["retained", "Нераспределённая прибыль (с начала плана)", 1], ["profit", "Чистая прибыль месяца (после процентов)", 1]];
 
-function CashView({ shop, kind }: { shop: number; kind: "cash" | "balance" }) {
+function CashView({ shop, kind, suffix }: { shop: number; suffix:string; kind: "cash" | "balance" }) {
   const [d, setD] = useState<Cash | null>(null);
   const [err, setErr] = useState("");
   const [edit, setEdit] = useState<string | null>(null);
-  const load = () => http.get<Cash>(`/api/shops/${shop}/plan/cash`).then(setD).catch((e) => setErr(e.message));
+  const load = () => http.get<Cash>(`/api/shops/${shop}/plan/cash${suffix}`).then(setD).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, [shop]);
   if (err) return <div className="err">{err}</div>;
   if (!d) return <div className="hint">Считаю…</div>;
   const manual = new Set(d.manual_fields.map(([k]) => k));
-  const setS = (k: string, v: unknown) => http.put(`/api/shops/${shop}/plan/settings`, { [k]: v }).then(load).catch((e) => setErr(e.message));
+  const setS = (k: string, v: unknown) => http.put(`/api/shops/${shop}/plan/settings${suffix}`, { [k]: v }).then(load).catch((e) => setErr(e.message));
   const rows = kind === "cash" ? CF : BAL;
   return (<>
     {kind === "cash" && d.can_edit && <div className="board-bar">
@@ -69,7 +69,7 @@ function CashView({ shop, kind }: { shop: number; kind: "cash" | "balance" }) {
             return (
               <td key={i} className={"n" + (v < 0 ? " down" : "") + (ed ? " click s-manual-soft" : "")} onClick={() => ed && setEdit(key)}>
                 {edit === key ? <input autoFocus defaultValue={Math.abs(v) || ""} onBlur={(e) => { setEdit(null);
-                  http.put(`/api/shops/${shop}/plan/cash`, { month: d.months[i], field: k, value: Number(e.target.value.replace(/\s/g, "")) || null }).then(load).catch((x) => setErr(x.message)); }}
+                  http.put(`/api/shops/${shop}/plan/cash${suffix}`, { month: d.months[i], field: k, value: Number(e.target.value.replace(/\s/g, "")) || null }).then(load).catch((x) => setErr(x.message)); }}
                   onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setEdit(null); }} />
                   : v ? nf.format(v) : ""}
               </td>);
@@ -86,6 +86,15 @@ type Scen = { months: string[]; articles: number; scenarios: Record<string, { co
 const SRC_T: Record<string, string> = { auto: "по сезонности (свои продажи год назад или частотность запроса)", flat: "как в базовом месяце (сезонности нет)", manual: "вручную" };
 
 export function Planning({ shop }: { shop: number }) {
+  const [choice, setChoice] = useState<{shop:number;id:number}|null>(null);
+  const id = choice?.shop === shop ? choice.id : null;
+  return <PlanEditor key={shop+":"+id} shop={shop} id={id} select={id=>setChoice({shop,id})} />;
+}
+
+function PlanEditor({shop,id,select}:{shop:number;id:number|null;select:(id:number)=>void}) {
+  const [creating,setCreating]=useState(false);
+  const [name,setName]=useState("");
+  const [base,setBase]=useState("");
   const [p, setP] = useState<Plan | null>(null);
   const [err, setErr] = useState("");
   const [metrics, setMetrics] = useState<string[]>(() => {   // до 5 показателей в ячейке
@@ -97,12 +106,14 @@ export function Planning({ shop }: { shop: number }) {
   });
   const [view, setView] = useState<"items" | "company" | "compare" | "cash" | "balance">("items");
   const [scen, setScen] = useState<Scen | null>(null);
-  useEffect(() => { if (view === "compare") { setScen(null); http.get<Scen>(`/api/shops/${shop}/plan/scenarios`).then(setScen).catch((e) => setErr(e.message)); } }, [view, shop, p]);
+  useEffect(() => { if (view === "compare") { setScen(null); http.get<Scen>(`/api/shops/${shop}/plan/scenarios${suffix}`).then(setScen).catch((e) => setErr(e.message)); } }, [view, shop, p]);
   const [edit, setEdit] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [fixed, setFixed] = useState("");
   const timer = useRef<number | undefined>(undefined);
-  const load = () => http.get<Plan>(`/api/shops/${shop}/plan`).then((x) => { setP(x); setFixed(String(x.settings.fixed_month || 0)); setErr(""); })
+  const version = id ?? p?.selected_id;
+  const suffix = version == null ? "" : "?plan_id="+version;
+  const load = () => http.get<Plan>(`/api/shops/${shop}/plan${suffix}`).then((x) => { setP(x); setFixed(String(x.settings.fixed_month || 0)); setErr(""); })
     .catch((e) => setErr(e.message));
   useEffect(() => { setP(null); load(); }, [shop]);
   useEffect(() => { try { localStorage.setItem("plan_metrics", JSON.stringify(metrics)); } catch { /* нет хранилища */ } }, [metrics]);
@@ -122,10 +133,10 @@ export function Planning({ shop }: { shop: number }) {
     setEdit(null);
     const v = raw.trim() === "" ? null : Number(raw.replace(",", ".").replace(/\s/g, ""));
     if (v !== null && !Number.isFinite(v)) return;
-    http.put(`/api/shops/${shop}/plan/cell`, { nm_id: nm, month, field: metric, value: v }).then(load).catch((e) => setErr(e.message));
+    http.put(`/api/shops/${shop}/plan/cell${suffix}`, { nm_id: nm, month, field: metric, value: v }).then(load).catch((e) => setErr(e.message));
   };
   const saveItem = (nm: number, main_query: string) =>
-    http.put(`/api/shops/${shop}/plan/item`, { nm_id: nm, main_query }).then(load).catch((e) => setErr(e.message));
+    http.put(`/api/shops/${shop}/plan/item${suffix}`, { nm_id: nm, main_query }).then(load).catch((e) => setErr(e.message));
   const run = p.run;
   const prog = run?.progress as { step?: string; done?: number; total?: number; note?: string; error?: string; cells_seasonal?: number; cells_flat?: number } | undefined;
   const rows = p.rows.filter((r) => !q.trim() || `${r.vendor_code} ${r.nm_id} ${r.title} ${r.main_query}`.toLowerCase().includes(q.trim().toLowerCase()));
@@ -137,13 +148,23 @@ export function Planning({ shop }: { shop: number }) {
     multi ? shown.map(([k, t, ty]) => <div key={k} className="pm">{f(k, t, ty)}</div>) : f(...shown[0]);
   return (
     <div className="board plan">
+      {!!p.versions?.length && <div className="board-bar">
+        <label>План <select value={p.selected_id} onChange={e=>select(Number(e.target.value))}>
+          {p.versions.map(v=><option key={v.id} value={v.id}>{v.title} · {v.id===p.active_id?"основной":"черновик"}</option>)}
+        </select></label>
+        {p.can_edit && <>{p.selected_id!==p.active_id && <button onClick={()=>http.post(`/api/shops/${shop}/plan/activate/${p.selected_id}`).then(load).catch(e=>setErr(e.message))}>Сделать основным</button>}
+          <input aria-label="Название черновика" placeholder="Название черновика" maxLength={100} value={name} onChange={e=>setName(e.target.value)}/>
+          <label>Опорный месяц <input type="month" value={base} onChange={e=>setBase(e.target.value)}/></label>
+          <button disabled={creating || !base || !name.trim()} onClick={()=>{setCreating(true); http.post<{id:number}>(`/api/shops/${shop}/plan/drafts`,{title:name,base_month:base+"-01"}).then(r=>select(r.id)).catch(e=>setErr(e.message)).finally(()=>setCreating(false));}}>Создать черновик</button>
+        </>}
+      </div>}
       <div className="board-bar">
         <select value={view} onChange={(e) => setView(e.target.value as "items" | "company" | "compare" | "cash" | "balance")}>
           <option value="items">По артикулам</option><option value="company">Итог по компании (ССП)</option><option value="compare">Сравнение схем</option>
           <option value="cash">Движение денег (ДДС)</option><option value="balance">Баланс</option>
         </select>
         {p.can_edit && <select value="" title="Переключить схему у всех артикулов. Ручные коэффициенты и ручные ячейки не теряются"
-          onChange={(e) => e.target.value && http.put(`/api/shops/${shop}/plan/method_all`, { method: e.target.value }).then(load).catch((x) => setErr(x.message))}>
+          onChange={(e) => e.target.value && http.put(`/api/shops/${shop}/plan/method_all${suffix}`, { method: e.target.value }).then(load).catch((x) => setErr(x.message))}>
           <option value="">Схема для всех…</option>
           {Object.entries(METHOD).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
         </select>}
@@ -159,25 +180,25 @@ export function Planning({ shop }: { shop: number }) {
         </details>}
         {view === "items" && <input className="q" placeholder="Поиск: артикул, запрос" value={q} onChange={(e) => setQ(e.target.value)} />}
         {p.can_edit && <>
-          <select value={p.settings.horizon} onChange={(e) => http.put(`/api/shops/${shop}/plan/settings`, { horizon: Number(e.target.value), fixed_month: Number(fixed) || 0 }).then(load)}>
+          <select value={p.settings.horizon} onChange={(e) => http.put(`/api/shops/${shop}/plan/settings${suffix}`, { horizon: Number(e.target.value), fixed_month: Number(fixed) || 0 }).then(load)}>
             <option value={6}>6 месяцев</option><option value={12}>12 месяцев</option>
           </select>
           <label title="ФОТ, аренда и прочие постоянные расходы в месяц — делятся на артикулы пропорционально штукам">Постоянные в мес
             <input className="w80" value={fixed} onChange={(e) => setFixed(e.target.value)}
-              onBlur={() => http.put(`/api/shops/${shop}/plan/settings`, { horizon: p.settings.horizon, fixed_month: Number(fixed.replace(/\s/g, "")) || 0 }).then(load)} /> ₽</label>
-          <button disabled={run?.status === "running"} onClick={() => http.post(`/api/shops/${shop}/plan/auto`).then(load).catch((e) => setErr(e.message))}>
+              onBlur={() => http.put(`/api/shops/${shop}/plan/settings${suffix}`, { horizon: p.settings.horizon, fixed_month: Number(fixed.replace(/\s/g, "")) || 0 }).then(load)} /> ₽</label>
+          <button disabled={run?.status === "running"} onClick={() => http.post(`/api/shops/${shop}/plan/auto${suffix}`).then(load).catch((e) => setErr(e.message))}>
             {run?.status === "running" ? "Строю…" : "⚙ Построить автоматически"}</button>
         </>}
       </div>
       <div className="hint">
         База — {mlabel(p.base_month)} (последний завершённый месяц): продажи = выкупы, цена = средний чек до СПП. СНО: {p.tax.regime}{p.tax.rate ? `, ${nf1.format(p.tax.rate * 100)} %` : ""}.
-        {" "}Сезонность месяц к месяцу: по своим продажам артикула год назад (если история есть), иначе по частотности главного запроса{p.wildbox ? " (Wildbox)" : " — Wildbox не подключён, ключ в «Настройках аккаунта»"}; цена — по среднему чеку выдачи запроса.
+        {" "}Сезонность месяц к месяцу: по своим продажам артикула год назад (если история есть), иначе по частотности главного запроса{p.wildbox ? " (Wildbox)" : " — Wildbox не подключён, подключение в «Настройках аккаунта»"}; цена — по среднему чеку выдачи запроса.
         {run && <> · Авто-построение: {run.status === "running" ? `${prog?.step || ""} ${prog?.done ?? ""}${prog?.total ? "/" + prog.total : ""}` : run.status === "done"
           ? `готово ${new Date(run.finished_at || run.started_at).toLocaleString("ru-RU")}${prog?.cells_seasonal != null ? ` (по сезонности ${prog.cells_seasonal}, плоско ${prog.cells_flat})` : ""}`
           : `ошибка: ${prog?.error || ""}`}{prog?.note ? ` · ${prog.note}` : ""}</>}
       </div>
       {err && <div className="err">{err}</div>}
-      {view === "cash" || view === "balance" ? <CashView shop={shop} kind={view} /> : view === "compare" ? (
+      {view === "cash" || view === "balance" ? <CashView suffix={suffix} shop={shop} kind={view} /> : view === "compare" ? (
         !scen ? <div className="hint">Считаю схемы…</div> : (
           <div className="board-wrap"><table className="board-t">
             <thead><tr><th className="sx c1">Схема</th><th>Показатель</th>{scen.months.map((m) => <th key={m}>{mlabel(m)}</th>)}<th>Итого</th></tr></thead>
@@ -225,7 +246,7 @@ export function Planning({ shop }: { shop: number }) {
                 <td className="sx c1" title={r.title}><b>{r.vendor_code}</b><div className="hint">{r.nm_id} · {r.subject}</div></td>
                 <td className="mcell">
                   {p.can_edit ? (
-                    <select value={r.method || "auto"} onChange={(e) => http.put(`/api/shops/${shop}/plan/item`, { nm_id: r.nm_id, method: e.target.value }).then(load).catch((x) => setErr(x.message))}>
+                    <select value={r.method || "auto"} onChange={(e) => http.put(`/api/shops/${shop}/plan/item${suffix}`, { nm_id: r.nm_id, method: e.target.value }).then(load).catch((x) => setErr(x.message))}>
                       {Object.entries(METHOD).map(([k, t]) => <option key={k} value={k}>{k === "auto" && r.method_used ? `авто (${METHOD[r.method_used] || r.method_used})` : t}</option>)}
                     </select>) : METHOD[r.method || r.method_used || "auto"]}
                 </td>

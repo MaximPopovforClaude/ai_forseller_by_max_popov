@@ -6,7 +6,7 @@ type Block = { key: string; title: string; scope: "platform" | "market" };
 type Grant = { id: number; name: string; kind: string; token_hint: string | null; shops: number[] | null; level: string; blocks: string[];
   created_at: string; expires_at: string | null; revoked_at: string | null; last_used_at: string | null; calls: number; workspace_id: number };
 type ShopR = { id: number; title: string; workspace_id: number; marketplace: string; role: string };
-type St = { grants: Grant[]; blocks: Block[]; levels: Record<string, string>; url: string; workspaces: { id: number; name: string; ok: boolean }[]; shops: ShopR[] };
+type St = { grants: Grant[]; blocks: Block[]; levels: Record<string, string>; url: string; wildbox_kit_shops?: number[]; workspaces: { id: number; name: string; ok: boolean }[]; shops: ShopR[] };
 export type GrantVal = { workspace_id: number; name: string; level: string; blocks: string[]; shops: number[] | null; days: number | null };
 type LogRow = { at: string; tool: string; shop_id: number | null; method: string | null; path: string | null; ok: boolean; error: string | null; ms: number | null };
 
@@ -69,12 +69,15 @@ export function AiLinks({ wsId }: { wsId: number }) {
   const [nw, setNw] = useState<GrantVal | null>(null);
   const [edit, setEdit] = useState<(GrantVal & { id: number }) | null>(null);
   const [tok, setTok] = useState("");
+  const [kitRecipient, setKitRecipient] = useState("");
+  const [kit, setKit] = useState("developer");
   const [log, setLog] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const load = () => http.get<St>("/api/mcp/grants").then(setSt).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, []);
   if (!st) return <div className="hint">{err || "Загрузка…"}</div>;
   const ws0 = st.workspaces.find((w) => w.id === wsId && w.ok) || st.workspaces.find((w) => w.ok);
+  const kitShops = st.shops.filter(s => s.workspace_id === wsId && st.wildbox_kit_shops?.includes(s.id));
   const sname = (id: number) => st.shops.find((s) => s.id === id)?.title || `#${id}`;
   const run = async (f: () => Promise<unknown>) => { setBusy(true); setErr(""); try { await f(); await load(); } catch (e) { setErr((e as Error).message); } setBusy(false); };
   const active = st.grants.filter((g) => !g.revoked_at);
@@ -99,8 +102,9 @@ export function AiLinks({ wsId }: { wsId: number }) {
       {tok && <div className="acc-box mcp-tok">
         <b>Токен создан — скопируйте сейчас, больше он не покажется</b>
         <code onClick={(e) => copyCell(tok, e.nativeEvent)} title="Нажмите — скопировать">{tok}</code>
-        <div className="hint">Claude Code:</div>
-        <code onClick={(e) => copyCell(cfg, e.nativeEvent)} title="Нажмите — скопировать">{cfg}</code>
+        {kitRecipient ? <div className="hint">Получатель — {kitRecipient}. Сохраните токен в его защищённых настройках MCP. Адрес подключения указан выше. Тип авторизации — Bearer.</div>
+          : <><div className="hint">Claude Code:</div>
+            <code onClick={(e) => copyCell(cfg, e.nativeEvent)} title="Нажмите — скопировать">{cfg}</code></>}
         <button onClick={() => setTok("")}>Скопировал, скрыть</button>
       </div>}
       {!ws0 ? <div className="hint">Подключение своих нейросетей — на тарифах с нейросетью («Наша нейросеть», «Ваша нейросеть»).</div>
@@ -108,10 +112,22 @@ export function AiLinks({ wsId }: { wsId: number }) {
           <b>Новый токен</b>
           <GrantForm st={st} v={nw} set={setNw} />
           <div className="acc-row">
-            <button disabled={busy || !nw.name.trim()} onClick={() => run(async () => { const r = await http.post<{ token: string }>("/api/mcp/grants", nw); setTok(r.token); setNw(null); })}>Создать токен</button>
+            <button disabled={busy || !nw.name.trim()} onClick={() => run(async () => { const r = await http.post<{ token: string }>("/api/mcp/grants", nw); setKitRecipient(""); setTok(r.token); setNw(null); })}>Создать токен</button>
             <button onClick={() => setNw(null)}>Отмена</button></div>
         </div>
           : <button className="mcp-add" onClick={() => setNw({ workspace_id: ws0.id, name: "", level: "read", blocks: [], shops: null, days: 90 })}>＋ Новый токен</button>}
+      {kitShops.length > 0 && <div className="acc-box">
+        <b>Wildbox для Кита</b>
+        <div className="hint">Один токен на 90 дней для всех твоих доступных магазинов. У каждого помощника свой токен.</div>
+        <details><summary>Доступные магазины ({kitShops.length})</summary>
+          {kitShops.map(s => <div key={s.id}>{s.title} · {MP[s.marketplace] || s.marketplace}</div>)}</details>
+        <div className="acc-row"><select aria-label="Помощник Wildbox" value={kit} onChange={e => setKit(e.target.value)}>
+          <option value="developer">Кит разработки</option><option value="personal">Личный Кит</option></select>
+          <button disabled={busy || !!tok} onClick={() => run(async () => {
+            const r = await http.post<{ token: string }>("/api/mcp/wildbox-kits", { workspace_id: wsId, assistant: kit });
+            setKitRecipient(`${kit === "personal" ? "Личный Кит" : "Кит разработки"} · все мои магазины`); setTok(r.token);
+          })}>Создать подключение Wildbox</button></div>
+      </div>}
       <h3>Подключения</h3>
       {!st.grants.length && <div className="hint">Пока нет. Подключите claude.ai / ChatGPT по адресу выше или создайте токен.</div>}
       {st.grants.map((g) => (
@@ -126,7 +142,10 @@ export function AiLinks({ wsId }: { wsId: number }) {
             <div className="hint">Магазины: {g.shops ? g.shops.map(sname).join(", ") : "все доступные"} · создано {dt(g.created_at)}
               {g.expires_at && ` · до ${dt(g.expires_at)}`} · вызовов {g.calls}{g.last_used_at && `, последний ${dt(g.last_used_at)}`}</div>
             <div className="acc-row">
-              {!g.revoked_at && <button onClick={() => setEdit({ ...g, days: null })}>Права</button>}
+              {!g.revoked_at && g.kind !== "wildbox_kit" && <button onClick={() => setEdit({ ...g, days: null })}>Права</button>}
+              {g.kind === "wildbox_kit" && g.shops && !g.revoked_at && (!g.expires_at || Date.parse(g.expires_at) > Date.now()) &&
+                g.workspace_id === wsId && kitShops.length > 0 &&
+                <button disabled={busy} onClick={() => run(() => http.post(`/api/mcp/wildbox-kits/${g.id}/all-shops`, {}))}>Подключить все мои магазины</button>}
               <button onClick={() => setLog(log === g.id ? null : g.id)}>{log === g.id ? "Скрыть журнал" : "Журнал"}</button>
               {!g.revoked_at && <button disabled={busy} onClick={() => confirm(`Отозвать «${g.name}»? Нейросеть сразу потеряет доступ.`) && run(() => http.del(`/api/mcp/grants/${g.id}`))}>Отозвать</button>}
             </div></>}

@@ -104,6 +104,13 @@ export function Actions({ shop }: { shop: number }) {
           {!b.soon && b.available && b.scope && wt && !b.scope_ok && <div className="err">В ключе на запись нет раздела «{b.scope}» — изменения этого блока не заработают.</div>}
           {b.key === "reviews" && b.available && <ReviewSettings b={b} s={s} onSave={(st) => saveBlock(b, b.enabled, st)} />}
           {b.key === "questions" && b.available && <QuestionSettings b={b} s={s} onSave={(st) => saveBlock(b, b.enabled, st)} />}
+          {b.key === "prices" && b.available && <label>Режим репрайсера <select aria-label="Режим репрайсера"
+            value={String(b.settings.price_mode || "confirm")} disabled={!s.can_admin}
+            onChange={e => saveBlock(b,b.enabled,{...b.settings,price_mode:e.target.value})}>
+            <option value="suggest">Только предлагать</option>
+            <option value="confirm">Предлагать плюс менять с разрешения пользователя</option>
+            <option value="auto" disabled>Менять автоматически · недоступно</option>
+          </select></label>}
           {b.key === "ads" && b.available && <AdsSettings b={b} s={s} onSave={(st) => saveBlock(b, b.enabled, st)} />}
         </div>
       ))}

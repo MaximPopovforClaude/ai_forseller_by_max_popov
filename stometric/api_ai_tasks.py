@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
 
-from . import ai_tasks, auth
+from . import ai_tasks, auth, task_stop
 from .config import today_msk
 from .ai_readability import display_text
 from .web import conn, current_user
@@ -144,16 +144,20 @@ def tasks_rebuild(shop_id: int, u=Depends(current_user), c=Depends(conn), *, req
                 'run_id': previous['id'], 'status': previous['status'], 'created': False, 'replayed': True}
                                                                              
                                                                               
-    if ai_tasks.retry_needs_review(ai_tasks.latest_attempt(c, shop_id)):
+    attempt = ai_tasks.latest_attempt(c, shop_id)
+    new_day = task_stop.independent_day(c, shop_id, attempt, d)
+    if ai_tasks.retry_needs_review(attempt) and not new_day:
         c.rollback()
         raise HTTPException(409, 'Предыдущий разбор прерван или остановлен из-за памяти. Сначала нужно выяснить причину; повтор не выполнен.')
+    if new_day:
+        task_stop.close_stopped(c, attempt)
     busy = c.execute("SELECT id,status FROM ai_task_runs WHERE account_id=%s AND status IN ('requested','running') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,id DESC LIMIT 1", (shop_id,)).fetchone()
     if busy:
         analytics_requests.remember(c, request_key, 'tasks', shop_id, u['id'], busy['id'])
         c.commit()
         return {"message": "Разбор уже " + ("идёт" if busy["status"] == "running" else "в очереди") + " — задачи обновятся сами.",
                 'run_id': busy['id'], 'status': busy['status'], 'created': False}
-    if request_key:
+    if request_key or new_day:
         from .kit_analytics import source_coverage
         coverage = source_coverage(c, shop_id, ai_tasks.marketplace(c, shop_id), d - timedelta(days=1))
         if not coverage.get('ready'):

@@ -4,7 +4,7 @@ const workerError = () => ({ok: false, status: 0, data: {detail:
 const send = (m) => new Promise(resolve => {
   let finished = false;
   const done = value => { if (!finished) { finished = true; clearTimeout(timer); resolve(value); } };
-  const timer = setTimeout(() => done(workerError()), 30000);
+  const timer = setTimeout(() => done(workerError()), 25000);
   try {
     chrome.runtime.sendMessage(m, response => {
       const error = chrome.runtime.lastError;
@@ -57,16 +57,30 @@ $("stop").onclick = async () => {
   $("recst").textContent = r.ok ? `Отправлено: ${r.data.n} запросов (запись №${r.data.id}). Спасибо!` : (r.data?.detail || "Запись не отправлена.");
 };
 $("now").onclick = async () => {
-  const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
-  if (!tab || !/^https:\/\/seller\.wildberries\.ru\//.test(tab.url || "")) {
-    $("nowst").textContent = "Откройте вкладку с кабинетом продавца WB (seller.wildberries.ru) и нажмите ещё раз.";return;
-  }
-  chrome.tabs.sendMessage(tab.id, {type: "entry_now"}, r => {
-    $("nowst").textContent = chrome.runtime.lastError
-      ? "Плагин ещё не встроен в эту вкладку — обновите страницу кабинета (F5) и нажмите ещё раз."
-      : r?.busy ? "Скачивание уже идёт — ход виден внизу слева в кабинете."
-      : r?.ok ? "Запустил — ход виден внизу слева в кабинете." : "Не удалось запустить скачивание. Обновите вкладку кабинета.";
-  });
+  const button = $("now"), status = $("nowst");
+  if (button.disabled) return;
+  button.disabled = true;
+  status.className = "hint";
+  status.textContent = "Связываюсь с вкладкой WB…";
+  try {
+    const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+    if (!tab || !/^https:\/\/seller\.wildberries\.ru\//.test(tab.url || "")) {
+      status.textContent = "Откройте вкладку с кабинетом продавца WB (seller.wildberries.ru) и нажмите ещё раз.";
+      return;
+    }
+    let r = await chrome.tabs.sendMessage(tab.id, {type: "entry_now"}, {frameId: 0});
+    while (r?.text) {
+      status.textContent = r.text;
+      status.className = r.bad ? "err" : "hint";
+      if (!r.running) return;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      r = await chrome.tabs.sendMessage(tab.id, {type: "entry_status"}, {frameId: 0});
+    }
+    status.textContent = "Вкладка не вернула статус. Обновите страницу кабинета WB и повторите.";
+  } catch {
+    status.className = "err";
+    status.textContent = "Нет связи с вкладкой WB. Обновите страницу кабинета и нажмите «Скачать сейчас» ещё раз.";
+  } finally { button.disabled = false; }
 };
 chrome.storage.local.get("entry_auto").then(x => {$("auto").checked = x.entry_auto !== false;}).catch(() => {});
 $("auto").onchange = () => chrome.storage.local.set({entry_auto: $("auto").checked});

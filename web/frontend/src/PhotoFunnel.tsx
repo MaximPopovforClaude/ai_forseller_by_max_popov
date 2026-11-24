@@ -14,7 +14,7 @@ type Per = { from: string; to: string; days: number; views: number | null; cart:
   covered_days?: number; expected_days?: number; conversion_days?: number;
   conv_order: number | null; orders_day: number | null; prices?: Prices | null; entry?: Entry | null };
 type Ev = { day: string; summary: string; before: string[] | null; after: string[] | null; effect?: { before: Eff; after: Eff }; period?: Per; period_before?: Per | null };
-type Full = { nm_id: number; own: boolean; current: string[] | null; taken_at: string | null; events: Ev[]; current_period?: Per | null };
+type Full = { nm_id: number; own: boolean; expanded_at?: string | null; current: string[] | null; taken_at: string | null; events: Ev[]; current_period?: Per | null };
 
 const nf = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 const num = (v: number | null | undefined) => v == null ? "—" : nf.format(v);
@@ -85,7 +85,7 @@ export function PhotoFunnel({ shop, selected = "", only = null }: { shop: number
               .catch(e => { if (stamp === context.current) setErr(e.message); }).finally(() => { if (stamp === context.current) setBusy(false); }); }}>
               {busy ? "Снимаю…" : "📸 Снять слепок сейчас"}</button>
             {msg && <span className="ok">{msg}</span>}{err && <span className="err">{err}</span>}</div>
-          <div className="acc-box"><b>Сейчас (первые 7 фото)</b><div className="pf-row"><Slides hashes={d.current} /><Kpi p={d.current_period} /></div></div>
+          <div className="acc-box"><b>Сейчас (до 15 фото)</b><div className="pf-row"><div><Slides hashes={d.current} />{d.expanded_at && <small>Наблюдение за позициями 8–15 с {dd(d.expanded_at)}</small>}</div><Kpi p={d.current_period} /></div></div>
           <div className="acc-box">
             <b>Предыдущие периоды</b>
             {!d.events.length && <div className="hint">Сохранённых изменений пока нет. История начинается с первого успешного слепка; более ранние замены фото по нему определить нельзя. Автоматический сбор выполняется ежедневно.</div>}

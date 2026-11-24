@@ -58,7 +58,7 @@ class Display(unittest.TestCase):
             for row in a['rows']:
                 self.assertNotIn('price_spp_days',row); self.assertNotIn('ads',row)
             b=manager.board(c,7,14,DAY,ads=True,prices=True)
-            prices.assert_called_once_with(c,7,date(2026,10,31),DAY)
+            prices.assert_called_once_with(c,7,date(2026,10,31),DAY,None,percentages={})
             by={r['nm_id']:r for r in b['rows']}
             self.assertEqual(by[1]['price_spp_days'],{str(DAY):80})
             self.assertEqual(by[2]['price_spp_days'],{})
@@ -95,7 +95,7 @@ class Sql(unittest.TestCase):
         ''')
 
     def test_real_daily_projection_matches_charts_boundaries_gaps_and_shop(self):
-        cases=[(7,1,'2026-11-12',{'orders':3,'orders_sum_spp':2593.47,'f_orders':99}),
+        cases=[(7,1,'2026-11-12',{'orders':3,'orders_sum_spp':2593.47,'orders_sum':3000,'f_orders':99}),
                (7,1,'2026-11-13',{'orders':0,'orders_sum_spp':0}),
                (7,2,'2026-11-12',{'orders':2}),
                (7,2,'2026-11-13',{'orders':2,'orders_sum_spp':0}),
@@ -104,7 +104,9 @@ class Sql(unittest.TestCase):
                (8,1,'2026-11-12',{'orders':1,'orders_sum_spp':9999})]
         for shop,nm,day,data in cases:
             self.c.execute('INSERT INTO agg_nm_day VALUES(%s,%s,%s,%s::jsonb)',(shop,nm,day,json.dumps(data)))
-        result=action_charts.daily_prices(self.c,7,date(2026,10,31),date(2026,11,14))
+        percentages = {}
+        result=action_charts.daily_prices(self.c,7,date(2026,10,31),date(2026,11,14),percentages=percentages)
+        self.assertEqual(percentages[1], {"2026-11-12":13.55,"2026-11-13":None})
         self.assertEqual(result,{1:{'2026-11-12':864.49,'2026-11-13':None},2:{'2026-11-12':None,'2026-11-13':0}})
         tax={'regime':'Другая СНО','rate':0,'vat':0,'vat_wb':0}
         chart=action_charts.values({DAY:cases[0][3]},[DAY],.8,tax)

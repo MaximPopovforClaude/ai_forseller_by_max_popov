@@ -316,7 +316,7 @@ def write_ai(c, r: dict, viewer_id: int, key: str, store: str = "auto") -> str:
 
 
 def _photo_snaps(cid: int) -> None:
-    """Слепки первых 7 фото каждой карточки сравнения (AVIF) — чтобы фотоворонку было видно и через месяц."""
+    """Слепки до 15 фото каждой карточки сравнения (AVIF) — чтобы фотоворонку было видно и через месяц."""
     from . import db, photos
     with db.connect() as c:
         r = c.execute("SELECT nm_ids FROM card_comparisons WHERE id=%s", (cid,)).fetchone()

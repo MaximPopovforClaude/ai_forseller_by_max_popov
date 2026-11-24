@@ -51,7 +51,7 @@ class Ctx:
 
 def registry():
     from . import content, prices, statistics, stocks, advert, finance, funnel, reports, feedbacks, questions
-    from .. import jam_daily
+    from .. import jam_daily, repricer
     return {
         "nomenclature": content.run,
         "tariffs": content.run_tariffs,
@@ -79,6 +79,7 @@ def registry():
         "questions": questions.run,
         "promotions": prices.run_promotions,
         "jam_daily": jam_daily.run,
+        "repricer": repricer.run,
     }
 
 

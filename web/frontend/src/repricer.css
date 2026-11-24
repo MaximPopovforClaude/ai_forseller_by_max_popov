@@ -1,0 +1,14 @@
+.rp {max-width:1100px;padding:16px}
+.rp fieldset {min-width:0;border:0;padding:0;margin:0}
+.rp .acc-box,.rp details {margin:14px 0}
+.rp summary {cursor:pointer;font-weight:600;padding:5px 0}
+.rp-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:12px 0}
+.rp-fields label,.rp textarea,.rp-consent label {display:block}
+.rp-fields label input,.rp-fields select,.rp textarea {display:block;width:100%;margin-top:4px}
+.rp-bar {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
+.rp-bar select {max-width:min(32rem,100%)}
+.rp-plot {display:flex;height:52px;gap:2px;align-items:end}.rp-plot i {flex:1;background:#9874e9;min-width:1px}
+.rp-slots {display:grid;grid-template-columns:repeat(auto-fit,minmax(42px,1fr));gap:3px}
+.rp-slots div {text-align:center;padding:4px}.rp-slots b {display:block}
+.rp-consent {padding:12px;border:1px solid #9874e9;border-radius:6px}
+.rp-heat {overflow-x:auto}.rp-heat-row {min-width:450px;display:grid;grid-template-columns:7em repeat(12,1fr);gap:2px}.rp-heat-row span {text-align:center;padding:3px}

@@ -169,6 +169,17 @@ class ScopeSQLTests(unittest.TestCase):
         self.assertFalse(self.c.execute("SELECT active FROM plans WHERE key='owner'").fetchone()['active'])
         self.assertIsNone(owner.key_for(self.c,self.shop,self.uid))
         with self.assertRaises(Exception):owner.save(self.c,self.uid,self.ws,[self.shop],True,{})
+    def test_external_wildbox_grant_is_limited_to_current_owner_shops(self):
+        from stometric.api_mcp import _kit_shops
+        self.assertEqual(_kit_shops(self.c, self.uid, self.ws), [])
+        self.configure()
+        self.assertEqual([row['shop_id'] for row in _kit_shops(self.c, self.uid, self.ws)], [self.shop])
+        self.assertEqual(_kit_shops(self.c, self.uid, self.ws, [self.cs]), [])
+        self.assertEqual(_kit_shops(self.c, self.uid, self.client), [])
+        self.assertEqual(_kit_shops(self.c, -1, self.ws), [])
+        self.c.execute('UPDATE accounts SET is_active=false WHERE id=%s', (self.shop,))
+        self.assertEqual(_kit_shops(self.c, self.uid, self.ws), [])
+
     def test_selected_owner_only_and_client_always_api(self):
         self.configure()
         self.assertTrue(ai_routing.shop_route(self.c,self.shop,self.uid)['ai_ready'])

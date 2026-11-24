@@ -61,6 +61,12 @@ def change_color(r: dict) -> str | None:
 def change_label(r: dict) -> str:
     """Короткая подпись изменения карточки для таблицы и доски действий."""
     f = r["field"]
+    if r['kind'] == 'stock_level':
+        from .product_observations import stock_label
+        return stock_label(f, r['old_value'], r['new_value'])
+    if r['kind'] == 'review_points':
+        from .product_observations import POINT_LABELS
+        return 'Баллы за отзывы: ' + POINT_LABELS[r['new_value']]
     from .ad_history import KINDS as AD_KINDS, label as ad_label
     if r["kind"] in AD_KINDS:
         return ad_label(r)
@@ -281,12 +287,13 @@ def day_cells(c, shop, df, dt, *, nms=None, metric_nms=None, ads=False, prices=F
                           WHERE a.account_id=%s AND a.day BETWEEN %s AND %s ORDER BY a.created_at""", (shop, df, dt), "a.nm_id"):
         acts.setdefault(r["nm_id"], {}).setdefault(r["day"].isoformat(), []).append(
             {"id": r["id"], "kind": r["kind"], "value": r["value"], "note": r["note"], "who": r["who"], "user_id": r["user_id"], "created_at": r.get("created_at")})
+    from .keyword_evidence import board_fields
     for r in read("""SELECT id, nm_id, (detected_at AT TIME ZONE 'Europe/Moscow')::date d, kind, field, old_value, new_value, detected_at, wb_updated_at
                           FROM card_changes WHERE account_id=%s AND (detected_at AT TIME ZONE 'Europe/Moscow')::date BETWEEN %s AND %s
                           ORDER BY detected_at""", (shop, df, dt)):
         acts.setdefault(r["nm_id"], {}).setdefault(r["d"].isoformat(), []).append(
             {"id": f"c{r['id']}", "kind": "auto:" + r["kind"], "value": change_label(r), "auto": True, "color": change_color(r),
-             "detected_at": r.get("detected_at"), "wb_updated_at": r.get("wb_updated_at")})
+             "detected_at": r.get("detected_at"), "wb_updated_at": r.get("wb_updated_at"), **board_fields(r)})
     for r in read("SELECT nm_id, day, promos FROM wb_promo_days WHERE account_id=%s AND day BETWEEN %s AND %s", (shop, df, dt)):
         acts.setdefault(r["nm_id"], {}).setdefault(r["day"].isoformat(), []).append(                                                    
             {"id": f"p{r['nm_id']}_{r['day']:%Y%m%d}", "kind": "auto:promo_day", "value": "В акции: " + ", ".join(sorted(r["promos"])), "auto": True})
@@ -306,10 +313,10 @@ def day_cells(c, shop, df, dt, *, nms=None, metric_nms=None, ads=False, prices=F
                            (shop, df, dt)):
             if r["s"]:
                 osum_day.setdefault(r["nm_id"], {})[r["day"].isoformat()] = float(r["s"])
-    price_days = {}
+    price_days, spp_days = {}, {}
     if prices:
         from .action_charts import daily_prices
-        price_days = daily_prices(c, shop, df, dt, nms) if nms is not None else daily_prices(c, shop, df, dt)
+        price_days = daily_prices(c, shop, df, dt, nms, percentages=spp_days)
     metrics = {}
     if ad_metrics:
         from . import action_ads
@@ -318,7 +325,7 @@ def day_cells(c, shop, df, dt, *, nms=None, metric_nms=None, ads=False, prices=F
     ids = set(nms or []) | set(metric_nms or []) | set(orders) | set(acts) | set(ad_day) | set(price_days) | set(metrics)
     return {nm: {
         "orders": orders.get(nm, {}), "actions": acts.get(nm, {}),
-        **({"price_spp_days": price_days.get(nm, {})} if prices else {}),
+        **({"price_spp_days": price_days.get(nm, {}), "spp_days": spp_days.get(nm, {})} if prices else {}),
         **({"ad_metrics": metrics.get(nm, {})} if ad_metrics else {}),
         **({"ads": {d: {**v, "osum": osum_day.get(nm, {}).get(d)} for d, v in ad_day.get(nm, {}).items()}} if ads else {}),
     } for nm in ids}

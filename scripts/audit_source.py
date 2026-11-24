@@ -9,6 +9,7 @@ SECRET = re.compile(r'-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----|'
                     r'\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}|'
                     r'\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}|'
                     r'\bAKIA[A-Z0-9]{16}\b|'
+                    r'(?i:[?&]wildbox_token=[A-Za-z0-9._~%+-]+)|'
                     r'postgres(?:ql)?://[^\s:@]+:[^\s@]+@')
 FORBIDDEN = {'.env', 'credentials.json', 'auth.json', 'bridge.sqlite3'}
 SKIP = {'.git', '.venv', 'node_modules', 'dist', '__pycache__', 'data'}

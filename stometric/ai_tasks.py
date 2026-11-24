@@ -77,7 +77,7 @@ def retry_needs_review(run: dict | None) -> bool:
 
 def latest_attempt(c, shop: int):
     """Pending UI requests cannot hide an unresolved attempt, including a prior day."""
-    return c.execute("""SELECT id,status,error,started_at FROM ai_task_runs
+    return c.execute("""SELECT id,status,error,started_at,day,finished_at FROM ai_task_runs
         WHERE account_id=%s AND status <> 'requested' ORDER BY id DESC LIMIT 1""", (shop,)).fetchone()
 
 

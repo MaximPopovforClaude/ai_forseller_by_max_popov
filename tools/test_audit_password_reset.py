@@ -253,6 +253,25 @@ class RecoveryPgTests(unittest.TestCase):
         sent = self.c.execute('SELECT * FROM audit_log WHERE workspace_id=1').fetchall()
         self.assertEqual({r['action'] for r in sent},{'auth/password-reset:issued','auth/password-reset:sent'})
 
+    def test_service_owner_can_manually_issue_from_own_workspace_for_unbound_employee(self):
+        body = api.IssueIn(delivery='manual', confirm_email='unbound@example.test', workspace_id=1)
+        for actor in (OWNER, {'id': 3}):                                                     
+            with self.assertRaises(HTTPException) as err:
+                api.admin_reset(6, body, REQ, Response(), u=actor, c=self.c)
+            self.assertEqual(err.exception.status_code, 403)
+            self.c.rollback()
+        self.c.execute("INSERT INTO memberships VALUES (1,1,'admin',NULL)")
+        self.c.commit()
+        with self.assertRaises(HTTPException) as err:
+            api.admin_reset(7, body, REQ, Response(), u=OWNER, c=self.c)
+        self.assertEqual(err.exception.status_code, 403)
+        self.c.rollback()
+        out = api.admin_reset(6, body, REQ, Response(), u=OWNER, c=self.c)
+        self.assertEqual(reset.info(self.c, self.token(out))['email'], body.confirm_email)
+        record = self.c.execute("SELECT workspace_id,delivery FROM password_reset_tokens WHERE user_id=6").fetchone()
+        self.assertEqual(record, {'workspace_id': 1, 'delivery': 'manual'})
+        self.assertEqual(self.c.execute("SELECT workspace_id FROM audit_log WHERE action='auth/password-reset:issued'").fetchone()['workspace_id'], 1)
+
     def test_http_contract_headers_csrf_and_manual_link(self):
         if self.single: self.skipTest('ASGI threadpool wakeup blocked by runtime; direct endpoint contract tested separately')
         def connection():

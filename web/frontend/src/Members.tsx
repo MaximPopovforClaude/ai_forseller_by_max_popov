@@ -34,7 +34,8 @@ function Row({ w, m, onDone, setErr }: { w: WorkspaceInfo; m: Member; onDone: ()
       <td className="acts">{!owner && <>
         {dirty && <button className="pri" onClick={() => api.setMember(w.id, m.id, { role, shop_ids: shops }).then(onDone).catch((e) => setErr(e.message))}>Сохранить</button>}
         <button onClick={() => { if (confirm(`Забрать доступ у ${m.email}?`)) api.removeMember(w.id, m.id).then(onDone).catch((e) => setErr(e.message)); }}>Убрать доступ</button>
-        {w.can_reset_passwords && m.is_active && !m.is_superadmin && <PasswordResetControl key={`${w.id}:${m.id}`} id={m.id} email={m.email} workspace={w.id} />}
+        {w.can_reset_passwords && m.is_active && !m.is_superadmin && <PasswordResetControl
+          key={`${w.id}:${m.id}:${!!w.can_create_reset_link}`} id={m.id} email={m.email} workspace={w.id} manual={w.can_create_reset_link} />}
       </>}</td>
     </tr>
   );

@@ -18,7 +18,7 @@ export function Notify() {
     const n = { ...s, ...v };
     setS(n);
     api.setNotify({ daily: n.daily, daily_time: n.daily_time, alerts: n.alerts, ai: n.ai, kinds: Object.fromEntries(n.kinds.map((k) => [k.key, k.on])),
-      send_from: n.send_from, send_to: n.send_to, daily_mine: n.daily_mine, muted_shops: n.shops.filter((x) => !x.on).map((x) => x.id) }).then(() => { setMsg("Сохранено"); setTimeout(() => setMsg(""), 2000); })
+      notes: v.notes, stock_days: v.stock_days, send_from: n.send_from, send_to: n.send_to, daily_mine: n.daily_mine, muted_shops: n.shops.filter((x) => !x.on).map((x) => x.id) }).then(() => { setMsg("Сохранено"); setTimeout(() => setMsg(""), 2000); })
       .catch((e) => setErr(e.message));
   };
   return (
@@ -63,6 +63,13 @@ export function Notify() {
       </div>
       {s.kinds.map((k) => <div className="acc-row" key={k.key}><span>{k.key === s.kinds[0].key ? "События" : ""}</span>
         <label><input type="checkbox" checked={k.on} onChange={(e) => save({ kinds: s.kinds.map((x) => x.key === k.key ? { ...x, on: e.target.checked } : x) })} /> {k.title}</label>
+        <input aria-label={"Свой текст · " + k.title} placeholder="Ваш текст к уведомлению" maxLength={250}
+          defaultValue={s.notes?.[k.key] || ""} onBlur={e => {
+            const value=e.target.value.trim();
+            if (value !== (s.notes?.[k.key] || "")) save({notes:{...s.notes,[k.key]:value}});
+          }} />
+        {k.key === "stock_low" && <label>Порог, дней <input type="number" min={1} max={365}
+          defaultValue={s.stock_days} onBlur={e => { if (e.target.reportValidity() && e.target.value) save({ stock_days: Number(e.target.value) }); }} /></label>}
       </div>)}
       {s.connected && <div className="acc-row"><span />
         <button onClick={() => api.notifyTest().then((r) => setMsg(r.ok ? "Сводка отправлена в Telegram" : "Не отправилось")).catch((e) => setErr(e.message))}>

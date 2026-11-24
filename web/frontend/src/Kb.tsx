@@ -14,6 +14,18 @@ const dt = (s: string) => new Date(s).toLocaleDateString("ru-RU");
 const kbSize = (n: number | null) => (!n ? "" : n > 1048576 ? `${(n / 1048576).toFixed(1)} МБ` : `${Math.max(1, Math.round(n / 1024))} КБ`);
 const fileUrl = (id: number, dl = false) => `/api/kb/items/${id}/file${dl ? "?dl=1" : ""}`;
 
+function preview(it: Item) {
+  if (it.kind==="photo" || (it.kind==="file" && (/^image\/(png|jpeg|webp|gif)$/i.test(it.mime||"")
+      || /\.(png|jpe?g|webp|gif)$/i.test(it.file_name||"")))) return fileUrl(it.id);
+  if (it.kind==="link" && it.url) {
+    try {
+      const url=new URL(it.url);
+      if(url.protocol==="https:" && !url.username && !url.password && /\.(png|jpe?g|webp|gif)$/i.test(url.pathname)) return url.href;
+    }catch {return null;}
+  }
+  return null;
+}
+
 /** База знаний пространства: разделы → подразделы, материалы (ссылка, файл, фото, заметка) с описанием; поиск. */
 export function Kb({ wsId }: { wsId: number }) {
   const [r, setR] = useState<Res | null>(null);
@@ -64,7 +76,7 @@ export function Kb({ wsId }: { wsId: number }) {
             onKeyDown={(e) => { if (e.key === "Enter") load(); }} /><button onClick={load}>Найти</button></div>
           {!r.items.length ? <div className="hint">{q ? "Ничего не нашлось." : "Здесь пока пусто."}</div> : r.items.map((it) => (
             <div key={it.id} className="kb-item">
-              {it.kind === "photo" && <img className="kb-thumb" src={fileUrl(it.id)} alt="" onClick={() => setOpen(it)} />}
+
               <div className="kb-body">
                 <div className="kb-t">{ICON[it.kind]}{" "}
                   {it.kind === "link" && it.url ? <a href={it.url} target="_blank" rel="noreferrer">{it.title}</a>
@@ -73,8 +85,10 @@ export function Kb({ wsId }: { wsId: number }) {
                     : <a href={fileUrl(it.id)} target="_blank" rel="noreferrer">{it.title}</a>}
                   {it.file_name && <span className="hint"> · {it.file_name} {kbSize(it.size)} · <a href={fileUrl(it.id, true)}>скачать</a></span>}
                 </div>
+                {preview(it) && <button className="link" onClick={()=>setOpen(it)} aria-label={"Увеличить "+it.title}>
+                  <img className="kb-inline-image" src={preview(it)!} loading="lazy" referrerPolicy="no-referrer" alt={it.title}/></button>}
                 {it.description && <div>{it.description}</div>}
-                {it.kind === "link" && /^https?:\/\/(www\.)?wildberries\.ru\/catalog\/[1-9][0-9]*\/detail\.aspx(?:[?#/]|$)/i.test(it.url || "") && <CardSlides key={`${wsId}:${it.id}:${it.url}`} item={it} />}
+                {it.kind === "link" && /^https?:\/\/(www\.)?wildberries\.ru\/catalog\/[1-9][0-9]*(?:\/detail\.aspx)?\/?(?:[?#]|$)/i.test(it.url || "") && <CardSlides key={`${wsId}:${it.id}:${it.url}`} item={it} />}
                 {it.kind === "note" && it.body && <div className="hint kb-note">{it.body.slice(0, 220)}{it.body.length > 220 ? "…" : ""}</div>}
                 <div className="hint">{[it.parent, it.section].filter(Boolean).join(" → ") || "без раздела"}{it.shop ? ` · 🔒 только ${it.shop}` : ""}
                   {" · "}{it.author || "—"}{it.source === "assistant" ? " через гномика" : ""}, {dt(it.created_at)}
@@ -90,7 +104,7 @@ export function Kb({ wsId }: { wsId: number }) {
         <div className="modal kb-open" onClick={(e) => e.stopPropagation()}>
           <div className="modal-h"><b>{open.title}</b><button className="link" onClick={() => setOpen(null)}>✕</button></div>
           {open.description && <div className="hint">{open.description}</div>}
-          {open.kind === "photo" ? <img src={fileUrl(open.id)} alt="" className="kb-big" /> : <div className="kb-note-full">{open.body}</div>}
+          {preview(open) ? <img src={preview(open)!} referrerPolicy="no-referrer" alt={open.title} className="kb-big" /> : <div className="kb-note-full">{open.body}</div>}
         </div>
       </div>}
     </div>

@@ -45,6 +45,7 @@ function load(file){if(modules.has(file))return modules.get(file).exports;
  new Function('require','module','exports',code)(name=>{
   if(name==='react')return React;if(name==='react/jsx-runtime')return require(path.join(deps,name));
   if(name==='./api')return{http,api:{}};
+  if(name==='./ReviewPointsImport')return load('ReviewPointsImport');
   if(name==='./Logo')return{Logo:()=>h('i',null,'logo')};if(name==='./PhotoFunnel')return{Slides:()=>null};
   if(name==='echarts-for-react')return{__esModule:true,default:()=>null};
   if(name==='./ActionSparks')return load('ActionSparks');if(name==='./ActionDayCell')return load('ActionDayCell');throw Error(name);
