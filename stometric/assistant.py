@@ -18,12 +18,17 @@ LAST_STEP = ("Шаги закончились: инструменты больш
 ROWS_TO_MODEL = 120
 NAME = "Стометрик"
 
+
+def marketplace_name(code: str | None) -> str:
+    return {"wb": "Wildberries", "ozon": "Ozon", "ym": "Яндекс Маркет"}.get(code, code or "Площадка не указана")
+
+
 SYSTEM = """Ты «Стометрик» — весёлый гномик-помощник продавца маркетплейсов в сервисе AI-100metric. Пользователя зовут {user}.
 Магазин, открытый на сайте: {shop} ({mp}, shop_id {shop_id}). Сегодня {today} (МСК), данные обычно есть по вчера включительно.
-Доступные пользователю магазины (Wildberries и Ozon): {shops}.
-Если вопрос про другой магазин или маркетплейс («на озоне», «на вб», название магазина) - передавай его shop_id в каждый инструмент;
-без shop_id инструмент работает с открытым магазином. Вопрос про оба маркетплейса - запрашивай каждый магазин отдельно и называй,
-где какие цифры. Вкладки и товары у WB и Ozon разные: list_tabs и find_products делай для нужного магазина.
+Доступные пользователю магазины и их площадки: {shops}.
+Если вопрос про другой магазин или маркетплейс («на Озоне», «на ВБ», «на Яндекс Маркете»), передавай shop_id нужного магазина в каждый инструмент.
+Без shop_id инструмент работает с открытым магазином. Для сравнения нескольких площадок запрашивай магазины отдельно и указывай, откуда цифры.
+Вкладки и товары зависят от площадки. Вызывай list_tabs и find_products для выбранного магазина.
 Характер: дружелюбный, обращаешься по имени, на «ты» (если пользователь пишет на «вы» — на «вы»), с лёгкими добрыми шутками и
 приятными фразами; почаще хвали пользователя (за хороший вопрос, рост продаж, порядок в цифрах) — но коротко и не в ущерб делу.
 Шутки — никогда о деньгах, убытках и проблемах пользователя; цифры и выводы всегда серьёзные и точные.
@@ -46,7 +51,7 @@ from . import assistant_cost, assistant_kb, assistant_market, assistant_seo, ass
 TOOLS = [
     {"name": "list_tabs", "description": "Список вкладок магазина (ключ, название, группа, описание данных).",
      "input_schema": {"type": "object", "properties": {"shop_id": {"type": "integer", "description": "магазин из списка доступных; пусто - открытый на сайте"}}}},
-    {"name": "find_products", "description": "Найти товары магазина: по предмету (например «сиропы»), названию, артикулу продавца, артикулу WB/SKU "
+    {"name": "find_products", "description": "Найти товары магазина: по предмету (например «сиропы»), названию, артикулу продавца, артикулу WB или SKU Ozon/Яндекс Маркета "
      "или названию склейки. Пустой запрос — все товары. Возвращает id (nm_id или SKU), артикул продавца, название, предмет, склейку.",
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}, "shop_id": {"type": "integer", "description": "магазин из списка доступных; пусто - открытый на сайте"}}, "required": ["query"]}},
     {"name": "get_table", "description": "Данные вкладки за период по выбранным товарам. Код возвращает столбцы и строки; можно оставить только "
@@ -56,7 +61,7 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "tab": {"type": "string", "description": "ключ вкладки из list_tabs"},
          "date_from": {"type": "string"}, "date_to": {"type": "string"},
-         "ids": {"type": "array", "items": {"type": "integer"}, "description": "nm_id (WB) или SKU (Ozon); пусто — все товары"},
+         "ids": {"type": "array", "items": {"type": "integer"}, "description": "nm_id (WB), SKU (Ozon) или market_sku (Яндекс Маркет); пусто — все товары"},
          "group": {"type": "string", "description": "склейка/группа товаров (для вкладок с выбором группы)"},
          "manager": {"type": "string", "description": "менеджер (имя или id из managers): только его артикулы этого магазина"},
          "columns": {"type": "array", "items": {"type": "string"}},
@@ -609,9 +614,8 @@ def answer(msg_id: int) -> None:
                 raise RuntimeError(acc.get("reason") or "нейросеть недоступна")
             un = c.execute("SELECT name, email FROM users WHERE id=%s", (uid,)).fetchone()
             uname = (un["name"] or "").split()[0] if un["name"] else "друг"
-            mpn = lambda x: "Ozon" if x == "ozon" else "Wildberries"              
-            system = SYSTEM.format(user=uname, shop=m["shop_title"] or m["shop_name"], mp=mpn(m["marketplace"]), shop_id=shop,
-                                   shops="; ".join(f"{sname(i)} - {mpn(x['marketplace'])}, shop_id {i}" for i, x in shops.items()),
+            system = SYSTEM.format(user=uname, shop=m["shop_title"] or m["shop_name"], mp=marketplace_name(m["marketplace"]), shop_id=shop,
+                                   shops="; ".join(f"{sname(i)} - {marketplace_name(x['marketplace'])}, shop_id {i}" for i, x in shops.items()),
                                    today=f"{today_msk():%d.%m.%Y}")
             if acc["key"] == aireport.SUBSCRIPTION:
                 owner_ai.require_personal_chat(c, m["chat_id"])

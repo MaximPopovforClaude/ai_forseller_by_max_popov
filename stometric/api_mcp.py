@@ -227,13 +227,14 @@ def _gnome(g: dict, name: str, args: dict) -> tuple[bool, str]:
 
 
 def _shops_info(g: dict) -> str:
+    from .assistant import marketplace_name
+
     with db.connect() as c:
         sh = mcp.shops(c, g)
-    mp = {"wb": "Wildberries", "ozon": "Ozon", "ym": "Яндекс Маркет"}
     return json.dumps({"connection": g["name"], "level": mcp.LEVELS[g["level"]],
                        "can_change": [mcp.BLOCKS[b][0] + (" (кабинет маркетплейса)" if b.startswith("market:") else " (платформа)")
                                       for b in sorted(mcp.allowed_blocks(g))],
-                       "shops": [{"shop_id": s["id"], "title": s["title"] or s["name"], "marketplace": mp.get(s["marketplace"], s["marketplace"]),
+                       "shops": [{"shop_id": s["id"], "title": s["title"] or s["name"], "marketplace": marketplace_name(s["marketplace"]),
                                   "role": s["role"]} for s in sh]}, ensure_ascii=False)
 
 
