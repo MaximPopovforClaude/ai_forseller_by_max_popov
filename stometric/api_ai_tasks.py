@@ -39,13 +39,26 @@ def tasks_get(shop_id: int, u=Depends(current_user), c=Depends(conn)):
             x["comments"].append(f["comment"])
         if f["user_id"] == u["id"]:
             x["mine"] = {"rating": f["rating"], "comment": f["comment"]}
-    runs = {r["day"]: r for r in c.execute("""SELECT DISTINCT ON (day) id, day, status, entry_ok, data_coverage, summary, started_at, finished_at FROM ai_task_runs
+    runs = {r["day"]: r for r in c.execute("""SELECT DISTINCT ON (day) id, day, status, error, entry_ok, data_coverage, summary, started_at, finished_at FROM ai_task_runs
                                               WHERE account_id=%s AND day >= %s ORDER BY day, id DESC""", (shop_id, d - timedelta(days=6)))}
+    blocked_day = None
+    if d not in runs:
+        prior = ai_tasks.latest_attempt(c, shop_id)
+        if prior and prior['day'] < d and (prior['status'] == 'running' or ai_tasks.retry_needs_review(prior)):
+            if not task_stop.independent_day(c, shop_id, prior, d):
+                blocked_day = prior['day']
+    for run in runs.values():
+        code = ai_tasks.failure_code(run.pop('error', None))
+        if run['status'] == 'error':
+            run['reason'] = ai_tasks.FAILURES[code][1] if code else 'Задачи этого запуска не сохранились.'
     from .entry_coverage import report_present
     entry_day = d - timedelta(days=1)
     platform = ai_tasks.marketplace(c, shop_id)
     entry_present = report_present(c, shop_id, entry_day) if platform == "wb" else None
     source_state = None
+    if platform == 'wb' and (d not in runs or runs[d]['status'] != 'ok'):
+        from .kit_analytics import source_coverage
+        source_state = source_coverage(c,shop_id,platform,entry_day)
     if platform == "ozon":
         from .ozon_task_data import coverage
         source_state = coverage(c, shop_id, entry_day)
@@ -67,6 +80,7 @@ def tasks_get(shop_id: int, u=Depends(current_user), c=Depends(conn)):
     runs = {day: {**run, 'summary': display_text(run.get('summary'))} for day, run in runs.items()}
     return jsonable_encoder({"enabled": True, "today": d, "runs": runs, "tasks": tasks, "tags": ai_tasks.TAGS, "cert": ai_tasks.CERT,
                              "entry_day": entry_day, "entry_present": entry_present, "marketplace": platform, "coverage": source_state,
+                             "blocked_day": blocked_day,
                              "status_t": ai_tasks.STATUS_T, "can_edit": auth.can(role, "editor")})
 
 

@@ -14,8 +14,11 @@ CHARTS = 'actions_board_charts'
 ADS = 'actions_board_ads'
 
 
-def params(end):
-    return {'end': end.isoformat()}
+def params(end, key=BASE):
+    p = {'end': end.isoformat()}
+    if key == CHARTS:
+        p['series'] = 'prices-v2'
+    return p
 
 
 def base(c, shop, end):
@@ -31,7 +34,7 @@ def window(data, days):
     rows = []
     for r in data['rows']:
         row = dict(r)
-        for field in ('orders', 'actions', 'ads', 'price_spp_days', 'spp_days'):
+        for field in ('orders', 'actions', 'ads', 'price_spp_days', 'price_before_spp_days', 'spp_days'):
             if field in r:
                 start = previous if field == 'orders' and data.get('mp', 'wb') == 'wb' else first
                 row[field] = {d: v for d, v in r[field].items() if start <= d <= last}
@@ -57,7 +60,7 @@ def get(c, shop, days=14, end=None, ad_metrics=False):
 
 def charts(c, shop, end=None):
     end = end or today_msk()
-    return tabcache.get(c, shop, CHARTS, params(end), lambda cc: action_charts.get(cc, shop, end))
+    return tabcache.get(c, shop, CHARTS, params(end, CHARTS), lambda cc: action_charts.get(cc, shop, end))
 
 
 def precompute(c, shop, mp, log=print):
@@ -79,7 +82,7 @@ def precompute(c, shop, mp, log=print):
     for key, fn in ((BASE, lambda cc: base(cc, shop, end)),
                     (CHARTS, lambda cc: action_charts.get(cc, shop, end))):
         try:
-            result = tabcache.compute_store(c, shop, key, params(end), fn)
+            result = tabcache.compute_store(c, shop, key, params(end, key), fn)
             if key == BASE: prepared = result
             log(f'  {key}: готово')
         except Exception as e:

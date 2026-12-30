@@ -79,6 +79,12 @@ class Mark(Input):
     own_price: int|None=Field(default=None,gt=0,le=100000000)
 
 
+class ManualPrice(Input):
+    price: Decimal=Field(ge=1,le=10_000_000,decimal_places=2)
+    base: int=Field(gt=0,le=100_000_000)
+    discount: int=Field(ge=0,lt=100)
+
+
 class Consent(Input):
     quote: int=Field(gt=0)
     nonce: UUID
@@ -176,6 +182,12 @@ def wb_call(fn,*args):
         raise HTTPException(409,str(e)) from None
     except (httpx.HTTPError,WBError,RateLimited):
         raise HTTPException(503,"WB не подтвердил данные. Проверьте историю заявки") from None
+
+
+@router.post("/manual/{nm}/preview")
+def manual_preview(shop:int,nm:int,body:ManualPrice,u=Depends(human),c=Depends(conn)):
+    access(c,u,shop,'editor')
+    return wb_call(execution.manual_preview,c,shop,u['id'],nm,body.price,body.base,body.discount)
 
 
 @router.post("/quotes/{qid}/preview")

@@ -354,6 +354,12 @@ def send_daily(c, uid: int, chat_id: int, force=False, only: int | None = None) 
     if not u:
         return False
     shops = auth.shops_for(c, u)
+    supported = [s for s in shops if s.get("marketplace") != "detmir"]
+    if shops and (not supported or only and any(s["id"] == only and s.get("marketplace") == "detmir" for s in shops)):
+        if only:
+            return bot_of(c, uid).send(chat_id, "Данные Детского мира доступны на сайте во вкладках магазина.")
+        return True
+    shops = supported
     if not only:                                                                                                                  
         off = muted(c, uid)
         if shops and off and all(s["id"] in off for s in shops):
@@ -535,36 +541,42 @@ def _morning_jobs():
         except Exception:                
             traceback.print_exc()
     threading.Thread(target=_photos, daemon=True).start()
-    with db.connect() as c, scheduled_ai(c):
-        for a in c.execute("SELECT id FROM accounts WHERE is_active AND marketplace='wb'").fetchall():
+    from concurrent.futures import ThreadPoolExecutor
+    from . import aireport
+
+    def summary(shop):
+        with db.connect() as c, scheduled_ai(c):
+            if aireport.shop_key(c, shop):
+                print("ИИ-сводка:", shop, aireport.build(c, shop), flush=True)
+
+    def insight(shop):
+        with db.connect() as c, scheduled_ai(c):
+            insights.build(c, shop)
+
+    def plan(shop):
+        from . import market, planning
+        with db.connect() as c:
+            plan_id = planning.active_id(c, shop)
+            if market.report_token(c, shop) and (today_msk().day == 2 or c.execute(
+                    f"SELECT 1 FROM {planning.version_table('plan_items',plan_id)} WHERE account_id=%s AND plan_id=%s AND query_src='subject' LIMIT 1",
+                    (shop, plan_id)).fetchone()):
+                print("план:", shop, planning.auto_build(shop), flush=True)
+
+    with db.connect() as c:
+        shops = c.execute("SELECT id,marketplace FROM accounts WHERE is_active AND marketplace IN ('wb','ozon')").fetchall()
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="morning-summary") as workers:
+        jobs = [workers.submit(summary, shop["id"]) for shop in shops]
+        jobs += [workers.submit(insight, shop["id"]) for shop in shops if shop["marketplace"] == "wb"]
+        for shop in shops:
+            if shop["marketplace"] == "wb":
+                try:
+                    plan(shop["id"])
+                except Exception:                
+                    traceback.print_exc()
+        for job in jobs:
             try:
-                insights.build(c, a["id"])
+                job.result()
             except Exception:                
-                c.rollback()
-                traceback.print_exc()
-            try:                                                                                                              
-                from . import market, planning
-                plan_id = planning.active_id(c, a["id"])
-                if market.shop_token(c, a["id"]) and (today_msk().day == 2 or c.execute(
-                        f"SELECT 1 FROM {planning.version_table('plan_items',plan_id)} WHERE account_id=%s AND plan_id=%s AND query_src='subject' LIMIT 1", (a["id"], plan_id)).fetchone()):
-                    print("план:", a["id"], planning.auto_build(a["id"]), flush=True)
-            except Exception:                
-                c.rollback()
-                traceback.print_exc()
-            try:
-                from . import aireport
-                if aireport.shop_key(c, a["id"]):
-                    print("ИИ-сводка:", a["id"], aireport.build(c, a["id"]), flush=True)
-            except Exception:                
-                c.rollback()
-                traceback.print_exc()
-        for a in c.execute("SELECT id FROM accounts WHERE is_active AND marketplace='ozon'").fetchall():
-            try:                                 
-                from . import aireport
-                if aireport.shop_key(c, a["id"]):
-                    print("ИИ-сводка Ozon:", a["id"], aireport.build(c, a["id"]), flush=True)
-            except Exception:                
-                c.rollback()
                 traceback.print_exc()
 
 
@@ -575,12 +587,19 @@ def _ads_jobs(morning: bool):
     """Реклама WB по всем магазинам: утром — итоги прошлых действий, рекомендованные ставки WB и пояснение нейросети; днём — быстрый разбор."""
     from . import ads_ai
     from .private_ai import scheduled_ai
-    with db.connect() as c, scheduled_ai(c):
-        for a in c.execute("SELECT id FROM accounts WHERE is_active AND marketplace='wb'").fetchall():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def shop_ads(shop):
+        with db.connect() as c, scheduled_ai(c):
+            print("реклама:", shop, ads_ai.run(c, shop, note=morning, slow=morning), flush=True)
+
+    with db.connect() as c:
+        shops = c.execute("SELECT id FROM accounts WHERE is_active AND marketplace='wb'").fetchall()
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="morning-ads") as workers:
+        for job in [workers.submit(shop_ads, shop["id"]) for shop in shops]:
             try:
-                print("реклама:", a["id"], ads_ai.run(c, a["id"], note=morning, slow=morning), flush=True)
+                job.result()
             except Exception:                
-                c.rollback()
                 traceback.print_exc()
 
 
@@ -672,7 +691,7 @@ def _as_shop(c, uid: int) -> dict | None:
 
 
 def _shop_kb(c, uid: int, cur: int | None) -> dict:
-    rows = [[{"text": ("✅ " if x["id"] == cur else "") + (x["title"] or x["name"]) + {"ozon": " · Ozon", "ym": " · Маркет"}.get(x.get("marketplace"), " · WB"),
+    rows = [[{"text": ("✅ " if x["id"] == cur else "") + (x["title"] or x["name"]) + {"ozon": " · Ozon", "ym": " · Маркет", "detmir": " · Детский мир"}.get(x.get("marketplace"), " · WB"),
               "callback_data": f"shop:{x['id']}"}] for x in _as_shops(c, uid)[:30]]
     return {"inline_keyboard": rows}
 

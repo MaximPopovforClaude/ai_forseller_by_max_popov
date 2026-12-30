@@ -61,6 +61,38 @@ def known_numbers(brief: str) -> set[int]:
     return {int(round(x)) for x in _nums(brief)}
 
 
+                                                                           
+FAILURES = {
+    'capacity': ('занят другими личными задачами','Все места анализа были заняты.'),
+    'provider_limit': ('codex limit','Достигнут лимит модели.'),
+    'validation': ('числ','Проверка чисел не приняла рекомендации.'),
+    'format': ('json','Модель вернула ответ в неверном формате.'),
+    'sources': ('источники для порученного разбора неполны','К началу разбора часть данных ещё не загрузилась.'),
+    'brief': ('returned non-zero exit status','Не удалось подготовить досье магазина.'),
+    'provider_timeout': ('время анализа истекло','Модель не завершила ответ за отведённое время.'),
+    'interrupted': ('прерван','Исполнитель остановился до сохранения задач.'),
+    'uncertain': ('uncertain','Завершение исполнителя требует проверки.'),
+}
+
+
+def failure_code(error):
+    message = str(error or '').casefold()
+    return next((code for code,(fragment,_) in FAILURES.items() if fragment in message), None)
+
+
+def failure_stage(error):
+    """Fixed labels for diagnosis; never expose the text recorded by a worker."""
+    for prefix, stage in (('uncertain model execution: ', 'model'), ('uncertain task persistence: ', 'save'),
+                          ('uncertain task completion: ', 'completion'), ('uncertain execution: ', 'worker')):
+        if (error or '').startswith(prefix):
+            subtype = error[len(prefix):]
+            return stage + '.' + (subtype if subtype in {
+                'AnalysisError', 'RuntimeError', 'MemoryError', 'TimeoutExpired', 'TimeoutError',
+                'ConnectionError', 'OperationalError'
+            } else 'timeout' if subtype == 'время анализа истекло' else 'unknown')
+    return failure_code(error) or 'unknown'
+
+
 def retry_needs_review(run: dict | None) -> bool:
     """An interrupted/OOM attempt needs diagnosis before an explicitly approved retry."""
     if not run:

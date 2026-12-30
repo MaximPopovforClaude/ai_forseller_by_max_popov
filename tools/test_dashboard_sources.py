@@ -110,7 +110,15 @@ class DashboardSources(unittest.TestCase):
         for fn in (basic.dash_nm, basic.dash_nm_days):
             self.assertIn('msg', fn(self.db, 1, {})['rows'][0])
 
-    def test_filters_and_legacy_home_calculation_contract_are_unchanged(self):
+    def test_home_cache_invalidates_statistics_and_changes_at_moscow_midnight(self):
+        with patch.object(tabcache, "today_msk", return_value=DAY):
+            home = tabcache.calculation_version("home", "v")
+            self.assertIn("home-orders:wb-funnel", home)
+            self.assertNotIn("home-orders:", tabcache.calculation_version("dash5", "v"))
+        with patch.object(tabcache, "today_msk", return_value=DAY + timedelta(days=1)):
+            self.assertNotEqual(home, tabcache.calculation_version("home", "v"))
+
+    def test_filters_and_legacy_compute_contract_are_unchanged(self):
         with patch.object(nm_day, 'iter_cached', return_value=iter(self.rows)) as read:
             basic.dash_nm(self.db, 1, self.filters())
         self.assertEqual(read.call_args.args[-1], [101])
@@ -120,7 +128,6 @@ class DashboardSources(unittest.TestCase):
         self.assertEqual(new['values']['day'][15],1500)
         self.assertEqual(old['values']['day'][63],new['values']['day'][63])
         self.assertNotIn(121,old['values']['day'])
-        self.assertEqual(basic.HOME_ROWS[0][1], 7)
 
 
 if __name__ == '__main__':

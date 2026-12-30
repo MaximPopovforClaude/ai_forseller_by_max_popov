@@ -1,10 +1,12 @@
 """Self-hosted application component."""
 
+from contextlib import nullcontext
 import json
 import threading
 import time
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -318,6 +320,8 @@ def _direct_authorize(c, r: dict):
 
 
 def _direct_one(c, r: dict):
+    from .platform_agents import AgentAlreadyStarted, execution
+
     rid = r["id"]
     subscription = r["model"] == vip.MODEL_ID
     provider = vip if subscription else oi
@@ -327,31 +331,63 @@ def _direct_one(c, r: dict):
             raise RenderError(VIP_UNAVAILABLE)
         token = None if subscription else oi.key(c, r["account_id"])
         refs = _direct_refs(c, r)
-                                                                         
-                                                                                
-        claimed = c.execute("""UPDATE vis_renders SET request_id=%s WHERE id=%s AND state='running'
-                               AND request_id IS NULL RETURNING id""", ("chatgpt:started" if subscription else "openai:started", rid)).fetchone()
+        remains = c.execute("SELECT 1 FROM vis_renders WHERE id=%s AND state='running' AND request_id IS NULL", (rid,)).fetchone()
         c.commit()
-        if not claimed:
+        if not remains:
             return
-        if subscription:
-            raw = vip.generate(r["prompt"], refs, r["created_by"], shop=r["account_id"])
-        else:
-            raw = oi.generate(token, r["prompt"], refs, r["created_by"])
-        token = None
-        _direct_authorize(c, r)
-        state = c.execute("SELECT state FROM vis_renders WHERE id=%s FOR UPDATE", (rid,)).fetchone()
-        if not state or state["state"] != "running":
+
+        def claim(marker):
+                                                                             
+                                                                   
+            row = c.execute("""UPDATE vis_renders SET request_id=%s WHERE id=%s AND state='running'
+                               AND request_id IS NULL RETURNING id""", (marker, rid)).fetchone()
             c.commit()
-            return
-        if r.get("zone"):
-            raw = _paste_exact(refs[0], raw, r["zone"])
-        ext = ".jpg" if subscription and oi.validate_image(raw) == "image/jpeg" else ".png"
-        f = visual.save(c, r["account_id"], r["project_id"], "render", f"{r['title'][:80]} · {provider.TITLE}{ext}",
-                        raw, r["created_by"], vip.MODEL_ID if subscription else oi.MODEL)
-        c.execute("UPDATE vis_renders SET state='done', file_id=%s, finished_at=now() WHERE id=%s", (f["id"], rid))
-        c.commit()
-        del refs, raw, token                                                           
+            return row is not None
+
+        def claim_vip():
+            try:
+                _direct_authorize(c, r)                                          
+            except RenderError as err:
+                raise vip.ImageError(str(err)) from None
+            if not claim('chatgpt:started'):
+                raise vip.ImageError('Отрисовка уже отправлена или отменена.')
+
+        if subscription:
+            scope = execution(r['account_id'], 'visual', 'visual_render', actor_id=r['created_by'],
+                              reference=str(rid), lane='interactive',
+                              subject={'project_id':r['project_id'], 'render_id':rid})
+        else:
+            scope = nullcontext()
+        with scope as run:
+            if subscription:
+                claim_vip()
+                raw = vip.generate(r["prompt"], refs, r["created_by"], shop=r["account_id"])
+            else:
+                _direct_authorize(c, r)
+                if not claim('openai:started'):
+                    return
+                raw = oi.generate(token, r["prompt"], refs, r["created_by"])
+            token = None
+            _direct_authorize(c, r)
+            state = c.execute("SELECT state FROM vis_renders WHERE id=%s FOR UPDATE", (rid,)).fetchone()
+            if not state or state["state"] != "running":
+                c.commit()
+                if run:
+                    run.result({'render_id':rid, 'saved':False})
+                return
+            if r.get("zone"):
+                raw = _paste_exact(refs[0], raw, r["zone"])
+            ext = ".jpg" if subscription and oi.validate_image(raw) == "image/jpeg" else ".png"
+            f = visual.save(c, r["account_id"], r["project_id"], "render", f"{r['title'][:80]} · {provider.TITLE}{ext}",
+                            raw, r["created_by"], vip.MODEL_ID if subscription else oi.MODEL)
+            c.execute("UPDATE vis_renders SET state='done', file_id=%s, finished_at=now() WHERE id=%s", (f["id"], rid))
+            c.commit()
+            if run:
+                run.result({'render_id':rid, 'file_id':f['id']})
+            del refs, raw, token                                                           
+    except AgentAlreadyStarted:
+        c.rollback()                                                         
+        return
     except Exception as exc:
         c.rollback()
         msg = str(exc) if isinstance(exc, (RenderError, oi.ImageError)) else provider.UNCERTAIN
@@ -516,30 +552,45 @@ def _jpeg(raw: bytes) -> bytes:
 
 def check(rid: int):
     """ИИ сравнивает готовую картинку с исходниками: товар тот же? русский текст без ошибок? Результат — подсказка в галерее."""
-    from . import visual_ai
+    from . import aireport, visual_ai
+    from .platform_agents import AgentAlreadyStarted, execution
+
     with db.connect() as c:
         r = c.execute("SELECT * FROM vis_renders WHERE id=%s", (rid,)).fetchone()
-        if not r or not r["file_id"]:
+        if not r or r["state"] != "done" or not r["file_id"] or r["check_res"] is not None:
             return
-        if r["model"] == vip.MODEL_ID:
-            _direct_authorize(c, r)
-            c._ai_actor_id = r["created_by"]
-        key = visual_ai._key(c, r["account_id"])
-        files = [visual_ai.TMP / f"chk_{r['file_id']}.jpg"]
+        shop, uid, file_id = r["account_id"], r["created_by"], r["file_id"]
+        _direct_authorize(c, r)
+        c._ai_actor_id = uid
+        key = visual_ai._key(c, shop)
         visual_ai.TMP.mkdir(parents=True, exist_ok=True)
-        files[0].write_bytes(visual.thumb(c, r["account_id"], r["file_id"], 1000))
-        for fid in [x for x in r["refs"] or [] if x != r["file_id"]][:2]:
-            p = visual_ai.TMP / f"chk_ref_{fid}.jpg"
-            p.write_bytes(visual.thumb(c, r["account_id"], fid, 800))
-            files.append(p)
-        res = visual_ai._ask(key, "Первое вложение - сгенерированный слайд карточки товара, остальные - реальные фото товара. Проверь:\n"
-                             "1) товар на слайде тот же, что на реальных фото (форма, цвет, пропорции, логотипы, упаковка, комплектация) - перечисли отличия;\n"
-                             "2) весь русский текст на слайде: выпиши его и найди орфографические ошибки, искажённые буквы, бессмысленные слова;\n"
-                             "3) нет ли значимого текста/деталей в углах.\n"
-                             'JSON: {"product_ok": true/false, "product_diff": ["..."], "text": "весь текст на слайде", "text_ok": true/false, '
-                             '"text_errors": ["..."], "corners_ok": true/false}', [str(x) for x in files], max_tokens=2000)
-        c.execute("UPDATE vis_renders SET check_res=%s WHERE id=%s", (json.dumps(res, ensure_ascii=False), rid))
-        c.commit()
+        try:
+            scope = execution(shop, "visual", "visual_review", actor_id=uid, lane="interactive",
+                              reference=f"{rid}:{file_id}", subject={"render_id":rid, "file_id":file_id}) \
+                if key == aireport.SUBSCRIPTION else nullcontext()
+            with scope as run, TemporaryDirectory(prefix="render-review-", dir=visual_ai.TMP) as tmp:
+                files = [Path(tmp) / "slide.jpg"]
+                files[0].write_bytes(visual.thumb(c, shop, file_id, 1000))
+                for fid in [x for x in r["refs"] or [] if x != file_id][:2]:
+                    p = Path(tmp) / f"source_{fid}.jpg"
+                    p.write_bytes(visual.thumb(c, shop, fid, 800))
+                    files.append(p)
+                c.commit()
+                res = visual_ai._ask(key, "Первое вложение - сгенерированный слайд карточки товара, остальные - реальные фото товара. Проверь:\n"
+                                     "1) товар на слайде тот же, что на реальных фото (форма, цвет, пропорции, логотипы, упаковка, комплектация) - перечисли отличия;\n"
+                                     "2) весь русский текст на слайде: выпиши его и найди орфографические ошибки, искажённые буквы, бессмысленные слова;\n"
+                                     "3) нет ли значимого текста/деталей в углах.\n"
+                                     'JSON: {"product_ok": true/false, "product_diff": ["..."], "text": "весь текст на слайде", "text_ok": true/false, '
+                                     '"text_errors": ["..."], "corners_ok": true/false}', [str(x) for x in files], max_tokens=2000)
+                _direct_authorize(c, r)
+                saved = c.execute("""UPDATE vis_renders SET check_res=%s WHERE id=%s AND account_id=%s AND file_id=%s
+                                  AND state='done' AND check_res IS NULL RETURNING id""",
+                                  (json.dumps(res, ensure_ascii=False), rid, shop, file_id)).fetchone()
+                c.commit()
+                if run:
+                    run.result({"render_id":rid, "file_id":file_id, "saved":bool(saved)})
+        except AgentAlreadyStarted:
+            return
 
 
 def renders(c, pid: int) -> list[dict]:

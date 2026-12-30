@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 
 from .config import today_msk
+from . import vat
 
 F = ["orders_sum", "orders_sum_spp", "orders", "buyouts", "buyouts_sum_before_spp", "commission_offer_orders", "logistics_orders",
      "cost_orders", "ads_upd", "ads_bonus", "storage", "acceptance_sum", "vat_orders", "vat_deduct_orders", "local_share"]
@@ -17,8 +18,11 @@ PAGE = 30
 
 def _tax(c, shop, d):
     t = c.execute("SELECT * FROM tax_settings WHERE account_id=%s AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1", (shop, d)).fetchone()
-    t = t or {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0}
-    return {"regime": t["regime"], "rate": float(t["rate"] or 0), "vat": float(t["vat_rate"] or 0), "vat_wb": float(t["vat_deduct_wb"] or 0)}
+    return _rates(t or vat.EMPTY)
+
+
+def _rates(t):
+    return {**({"vat_parts": vat.fractions(t)} if t.get("vat_mode") else {}), "regime": t["regime"], "rate": float(t["rate"] or 0), "vat": float(t["vat_rate"] or 0), "vat_wb": float(t["vat_deduct_wb"] or 0)}
 
 
 def profit(S: dict, bp: float, tx: dict) -> float:
@@ -32,11 +36,18 @@ def profit(S: dict, bp: float, tx: dict) -> float:
     r23, r27 = -g("ads_upd"), -(g("storage") + g("acceptance_sum"))
     r33 = -g("vat_orders") * bp
     r34 = g("vat_deduct_orders") * bp + ((r20 + r21 + r27 + r23) * tx["vat_wb"] / (1 + tx["vat_wb"]) * -1 if tx["vat"] >= 0.10 else 0)
+    if "vat_parts" in tx:
+        output, purchase, services = tx["vat_parts"]
+        r33 = -r17 * output
+        r34 = (g("purchase_cost") * bp if "purchase_cost" in S else r22) * purchase - (r20 + r21 + r27 + r23) * services
     if tx["regime"] == "УСН доход":
         r32 = -tx["rate"] * (r17 + r33)
     elif tx["regime"] == "УСН доходы-расходы":
         base = r18 + r23 + r27 + r33
-        r32 = -(tx["rate"] * base if tx["rate"] * base > r17 * 0.01 else r17 * 0.01)
+        if "vat_parts" in tx:
+            base += r34
+            r17 += r33
+        r32 = -max(tx["rate"] * base, r17 * .01)
     elif tx["regime"] == "ОСНО":
         r32 = -tx["rate"] * max(0.0, r18 + r23 + r27 + r33 + r34)
     elif tx["regime"] == "ОСНО ИП (НДФЛ)":
@@ -104,10 +115,11 @@ def _bp_weeks(c, shop, nms: set, end: date) -> dict:
     acc = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
     lo = end - timedelta(days=62)
     for g in real_week.cached(c, shop):
-        if g["nm_id"] in nms and g["date_from"] and date.fromisoformat(g["date_to"]) >= lo:
-            a = acc[g["nm_id"]][g["date_to"]]
+        if g["nm_id"] in nms and g["date_from"] and lo <= date.fromisoformat(g["date_to"]) <= end:
+            a = acc[g["nm_id"]][(g["date_from"], g["date_to"])]
             a[0] += float(g["deliveries"] or 0); a[1] += float(g["returns"] or 0)
-    return {nm: [max(0.0, (d - r) / d) if d else None for d, r in (v[k] for k in sorted(v))] for nm, v in acc.items()}
+    return {nm: [("/".join(period), max(0.0, (d-r)/d) if d else None)
+                 for period, (d, r) in sorted(weeks.items())] for nm, weeks in acc.items()}
 
 
 _PLAN: dict = {}
@@ -178,8 +190,14 @@ def compute(c, shop: int, month: date, flt: dict, sort: str = "orders_sum", offs
     end = min(m1, today)                                                                      
     wend = min(m1, today - timedelta(days=1)) if cur and today.day > 1 else end                                                                       
     lo = min(m0, end - timedelta(days=29), calendar_weeks(end)[0][0])
-    tx = _tax(c, shop, end)
     mp = c.execute("SELECT marketplace FROM accounts WHERE id=%s", (shop,)).fetchone()["marketplace"]
+    if mp == "wb":
+        history = vat.timeline(c, shop, end)
+        tx = _rates(history[-1] if history else vat.EMPTY)
+        if any(t.get("vat_mode") for t in history):
+            tx["history"] = history
+    else:
+        tx = _tax(c, shop, end)
     src = None
     if mp != "wb":                                                                                        
         from . import rnp_mp
@@ -271,19 +289,33 @@ def _finish(c, shop, mp, m0, m1, cur, end, wend, tx, nom, day, bp, bp0, pl, stoc
                 _add(S, {k: r.get(k) for k in F})
         return S
 
+    from functools import lru_cache
+
+    @lru_cache(None)
+    def rates(a, z):
+        if not tx.get("history"):
+            return [(a, z, tx)]
+        return [(l, h, _rates(t)) for l, h, t in vat.intervals(tx["history"], a, z)]
+
+    def period_profit(nm, a, z, sums, b):
+        parts = rates(a, z)
+        if len(parts) == 1:
+            return profit(sums, b, parts[0][2])
+        return sum(profit(agg(nm, l, h), b, t) for l, h, t in parts)
+
     for nm in nms:
         b = bp.get(nm, bp0)
         Sm = agg(nm, m0, end)
-        Pm = profit(Sm, b, tx)
+        Pm = period_profit(nm, m0, end, Sm, b)
         vm = _vals(Sm, b, tx, Pm)
         fcS = agg(nm, m0, wend)
         k = dim / elapsed if cur and elapsed > 0 else 1.0
-        fcP = profit(fcS, b, tx)
+        fcP = period_profit(nm, m0, wend, fcS, b)
         dvals, sp = {}, {"orders_sum": [], "buyouts_sum": [], "drr": [], "profit": [], "price_spp": [], "krrr": [], "margin_pre": []}
         for d in sorted(set(days) | set(spark_days)):
             r = day[nm].get(d) or {}
             S = {k2: r.get(k2) for k2 in F}
-            P = profit(S, b, tx)
+            P = profit(S, b, rates(d, d)[0][2])
             v = _vals(S, b, tx, P)
             if m0 <= d <= end:
                 dvals[d.isoformat()] = v
@@ -297,7 +329,7 @@ def _finish(c, shop, mp, m0, m1, cur, end, wend, tx, nom, day, bp, bp0, pl, stoc
         wk = []
         for i, (a, z) in enumerate(weeks):
             S = agg(nm, a, z)
-            P = profit(S, b, tx)
+            P = period_profit(nm, a, z, S, b)
             wk.append(_vals(S, b, tx, P))
             _add(TOT["weeks"][i][0], S); TOT["weeks"][i][0]["_r15"] = TOT["weeks"][i][0].get("_r15", 0.0) + float(S.get("orders_sum") or 0) * b
             TOT["weeks"][i][1] += P
@@ -348,7 +380,7 @@ def _finish(c, shop, mp, m0, m1, cur, end, wend, tx, nom, day, bp, bp0, pl, stoc
                 if r:
                     Sx = {k2: r.get(k2) for k2 in F}
                     _add(S, Sx); S["_r15"] = S.get("_r15", 0.0) + float(Sx.get("orders_sum") or 0) * bp.get(blk_nm, bp0)
-                    P += profit(Sx, bp.get(blk_nm, bp0), tx)
+                    P += profit(Sx, bp.get(blk_nm, bp0), rates(d, d)[0][2])
         v = _vals(S, 1.0, tx, P)
         for key in ("orders_sum", "buyouts_sum", "drr", "profit"):
             tsp[key].append(v[key])
@@ -369,7 +401,9 @@ def _finish(c, shop, mp, m0, m1, cur, end, wend, tx, nom, day, bp, bp0, pl, stoc
     page = blocks[offset:offset + PAGE]
     bw = _bp_weeks(c, shop, {b_["nm_id"] for b_ in page}, end) if mp == "wb" else {}
     for b_ in page:
-        b_["bp_weeks"] = bw.get(b_["nm_id"])
+        history = bw.get(b_["nm_id"], [])
+        b_["bp_periods"] = [period for period, _ in history]
+        b_["bp_weeks"] = [v for _, v in history] or None
     brands = sorted({(nom.get(n) or {}).get("brand") for n in nom if (nom.get(n) or {}).get("brand")})
     subjects = sorted({(nom.get(n) or {}).get("subject") for n in nom if (nom.get(n) or {}).get("subject")})
     return {"month": m0.isoformat(), "days": [d.isoformat() for d in days], "spark_from": spark_days[0].isoformat(),

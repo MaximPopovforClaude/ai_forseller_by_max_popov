@@ -5,7 +5,7 @@ const d = (s: string | null | undefined) => (s ? new Date(s).toLocaleDateString(
 const dt = (s: string | null) => (s ? new Date(s).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : "—");
 
 /** Магазины кабинета: добавить с ключом API, заменить ключ, ход первой загрузки. Ключ обратно не показывается никогда. */
-const MP: Record<string, string> = { wb: "Wildberries", ozon: "Ozon", ym: "Яндекс Маркет" };
+const MP: Record<string, string> = { wb: "Wildberries", ozon: "Ozon", ym: "Яндекс Маркет", detmir: "Детский мир" };
 
 export function Shops({ w, reload, onShopsChanged }: { w: WorkspaceInfo; reload: () => void; onShopsChanged: () => void }) {
   const isAdmin = w.role === "owner" || w.role === "admin";
@@ -18,7 +18,7 @@ export function Shops({ w, reload, onShopsChanged }: { w: WorkspaceInfo; reload:
   const [warnings, setWarnings] = useState<string[]>([]);
   const [repl, setRepl] = useState<number | null>(null);
   const [newTok, setNewTok] = useState("");
-  const [mp, setMp] = useState<"wb" | "ozon" | "ym">("wb");
+  const [mp, setMp] = useState<"wb" | "ozon" | "ym" | "detmir">("wb");
   const [clientId, setClientId] = useState("");
   const [adId, setAdId] = useState("");
   const [adSecret, setAdSecret] = useState("");
@@ -33,6 +33,7 @@ export function Shops({ w, reload, onShopsChanged }: { w: WorkspaceInfo; reload:
     return `обновлено ${dt(s.last_ok)}`;
   };
   const exp = (s: WorkspaceInfo["shops"][number]) => {
+    if (s.marketplace === "detmir") return "Подключён по API";
     if (!s.token) return s.token_server ? "на сервере" : "—";
     if (s.marketplace === "ym") return <span title={(s.token.scopes || []).join(", ")}>кабинет {s.token.seller_oid}{s.token.read_only ? ", только чтение" : ""}</span>;
     if (s.marketplace === "ozon") return <span title={(s.token.roles || []).join(", ")}>Client-Id {s.token.seller_oid}{s.token.roles?.length ? `, роли: ${s.token.roles.join(", ")}` : ""}
@@ -57,7 +58,7 @@ export function Shops({ w, reload, onShopsChanged }: { w: WorkspaceInfo; reload:
             {isAdmin && <td className="acts">
               {repl === s.id ? <>
                 <input type="password" className="tok-in" placeholder={s.marketplace === "ozon" ? "Новый Api-Key Ozon" : s.marketplace === "ym" ? "Новый Api-Key Маркета" : "Новый ключ API"} value={newTok} onChange={(e) => setNewTok(e.target.value)} autoComplete="off" />
-                <button className="pri" disabled={busy || newTok.length < 20} onClick={() => { setBusy(true); setErr(""); setOk(""); setWarnings([]);
+                <button className="pri" disabled={busy || (s.marketplace === "detmir" ? !newTok.trim() : newTok.length < 20)} onClick={() => { setBusy(true); setErr(""); setOk(""); setWarnings([]);
                   api.replaceToken(s.id, newTok).then((r) => { setOk("Ключ заменён"); setWarnings(r.warnings || []); setRepl(null); setNewTok(""); reload(); })
                     .catch((e) => setErr(e.message)).finally(() => setBusy(false)); }}>{busy ? "Проверяю…" : "Сохранить"}</button>
                 <button onClick={() => { setRepl(null); setNewTok(""); }}>Отмена</button>
@@ -80,14 +81,15 @@ export function Shops({ w, reload, onShopsChanged }: { w: WorkspaceInfo; reload:
       {isAdmin && adding && (
         <div className="add-box">
           <div className="acc-row"><span>Название</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Например: ИП Иванов / бренд" /></div>
-          <div className="acc-row"><span>Площадка</span><select value={mp} onChange={(e) => setMp(e.target.value as "wb" | "ozon" | "ym")}><option value="wb">Wildberries</option><option value="ozon">Ozon</option><option value="ym">Яндекс Маркет</option></select></div>
+          <div className="acc-row"><span>Площадка</span><select value={mp} onChange={(e) => { setMp(e.target.value as typeof mp); setToken(""); setClientId(""); setAdId(""); setAdSecret(""); }}><option value="wb">Wildberries</option><option value="ozon">Ozon</option><option value="ym">Яндекс Маркет</option><option value="detmir">Детский мир</option></select></div>
+          {mp === "detmir" && <div className="acc-row"><span>Client ID</span><input placeholder="Client ID Детского мира" value={clientId} onChange={(e) => setClientId(e.target.value)} autoComplete="off" /></div>}
           {mp === "ozon" && <div className="acc-row"><span>Client-Id</span><input value={clientId} onChange={(e) => setClientId(e.target.value.replace(/\D/g, ""))} inputMode="numeric" placeholder="Число из ЛК Ozon" /></div>}
           <div className="acc-row"><span>{mp === "wb" ? "Ключ API" : "Api-Key"}</span><input type="password" className="tok-in" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" placeholder="Вставьте ключ" /></div>
           {mp === "ozon" && <>
             <div className="acc-row"><span>Реклама: Client ID</span><input value={adId} onChange={(e) => setAdId(e.target.value.trim())} autoComplete="off" placeholder="Необязательно, можно добавить позже" /></div>
             <div className="acc-row"><span>Реклама: Client Secret</span><input type="password" className="tok-in" value={adSecret} onChange={(e) => setAdSecret(e.target.value.trim())} autoComplete="off" placeholder="Необязательно" /></div>
           </>}
-          {mp === "ozon" ? <div className="hint">
+          {mp === "detmir" ? <div className="hint">Введите данные из кабинета поставщика Детского мира. Платформа проверит доступ к каталогу и начнёт загрузку FBO и FBS.</div> : mp === "ozon" ? <div className="hint">
             Где взять: личный кабинет Ozon → Настройки → Seller API. Client-Id — число вверху страницы; Api-Key — «Сгенерировать ключ»,
             роль лучше «Admin read only» (только чтение: товары, цены, остатки, отправления, финансы, аналитика). Ключ хранится
             зашифрованным и больше нигде не показывается.<br />
@@ -103,8 +105,8 @@ export function Shops({ w, reload, onShopsChanged }: { w: WorkspaceInfo; reload:
             Ключ хранится зашифрованным и больше нигде не показывается.
           </div>}
           <div className="acc-row"><span />
-            <button className="pri" disabled={busy || !title.trim() || token.length < 20 || (mp === "ozon" && (!clientId || !adId !== !adSecret))} onClick={() => { setBusy(true); setErr(""); setOk(""); setWarnings([]);
-              api.addShop(w.id, { title, token, marketplace: mp, client_id: mp === "ozon" ? clientId : undefined,
+            <button className="pri" disabled={busy || !title.trim() || (mp === "detmir" ? !token.trim() || !clientId.trim() : token.length < 20) || (mp === "ozon" && (!clientId || !adId !== !adSecret))} onClick={() => { setBusy(true); setErr(""); setOk(""); setWarnings([]);
+              api.addShop(w.id, { title, token, marketplace: mp, client_id: mp === "ozon" || mp === "detmir" ? clientId : undefined,
                 ad_client_id: mp === "ozon" && adId ? adId : undefined, ad_client_secret: mp === "ozon" && adSecret ? adSecret : undefined }).then((r) => {
                 setOk(r.first_load ? "Магазин добавлен — грузим историю (обычно около часа); таблицы наполняются по ходу." : "Магазин добавлен — история догрузится автосбором в течение пары часов.");
                 setWarnings(r.warnings || []);

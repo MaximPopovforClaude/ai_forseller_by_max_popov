@@ -73,6 +73,17 @@ class Cached:
         def fetchall(self):
             return list(self)
 
+        def unit_transactions(self, sku):
+            """Preserve operation order, shared expenses and multi-SKU allocations."""
+            from heapq import merge
+            if not hasattr(self, "_operations"):
+                self._operations = defaultdict(list)
+                for pos, row in enumerate(self):
+                    for key in set(row["skus"] or ()) or {None}:
+                        self._operations[key].append((pos, row))
+            for _, row in merge(self._operations[sku], self._operations[None]):
+                yield row
+
     def __init__(self, c):
         self.c, self.m = c, {}
 
@@ -84,14 +95,17 @@ class Cached:
 
 
 def compute(c, shop: int, kind: str, d_from: date, d_to: date, skus: list[int] | None = None,
-            per: list[tuple[str, date, date]] | None = None) -> dict:
+            per: list[tuple[str, date, date]] | None = None, *, unit_only: bool = False) -> dict:
+    if unit_only and (not isinstance(c, Cached) or not skus or len(skus) != 1):
+        raise ValueError("Unit calculation requires a single SKU and a local cache")
     per = per or periods(kind, d_from, d_to)
     lo, hi = min(p[1] for p in per), max(p[2] for p in per)
     flt = (lambda s: skus is None or s in skus)
     cost = _costs(c, shop, hi)
     D = defaultdict(lambda: defaultdict(float))                                     
     names = {"svc": set(), "item": set(), "non": set()}
-    order_days = order_prices.load_daily(c, shop, lo, hi, skus)
+                                                                              
+    order_days = None if unit_only else order_prices.load_daily(c, shop, lo, hi, skus)
 
              
     for r in c.execute("SELECT day, sku, m FROM oz_analytics WHERE account_id=%s AND day BETWEEN %s AND %s", (shop, lo, hi)):
@@ -130,9 +144,13 @@ def compute(c, shop: int, kind: str, d_from: date, d_to: date, skus: list[int] |
                                                                                 
                                                                                 
     raw_column = "NULL::jsonb AS raw" if real and skus is None else "raw"
-    for t in c.execute(f"""SELECT op_day, operation_type, type_name, tx_type, amount, accruals_for_sale, sale_commission, delivery_charge,
+    transactions = c.execute(f"""SELECT op_day, operation_type, type_name, tx_type, amount, accruals_for_sale, sale_commission, delivery_charge,
                                  return_delivery_charge, skus, qty, {raw_column}, raw->'services' services
-                          FROM oz_transactions WHERE account_id=%s AND op_day BETWEEN %s AND %s""", (shop, lo, hi)):
+                          FROM oz_transactions WHERE account_id=%s AND op_day BETWEEN %s AND %s""", (shop, lo, hi))
+                                                                                     
+    if unit_only and real:
+        transactions = transactions.unit_transactions(skus[0])
+    for t in transactions:
         sk = t["skus"] or []
         typ = (t["tx_type"] or "").lower()
         day = t["op_day"]
@@ -234,7 +252,7 @@ def compute(c, shop: int, kind: str, d_from: date, d_to: date, skus: list[int] |
         pass
 
                                                  
-    snaps = [r["snap_at"] for r in c.execute("SELECT DISTINCT snap_at FROM oz_stocks WHERE account_id=%s AND snap_at::date <= %s ORDER BY 1",
+    snaps = [] if unit_only else [r["snap_at"] for r in c.execute("SELECT DISTINCT snap_at FROM oz_stocks WHERE account_id=%s AND snap_at::date <= %s ORDER BY 1",
                                              (shop, hi))]
 
     def stock_at(d: date):
@@ -325,10 +343,13 @@ def compute(c, shop: int, kind: str, d_from: date, d_to: date, skus: list[int] |
                        + v["ads_filter"])
         v["margin"] = v["profit"] / v["sales_total"] if v["sales_total"] else 0
         v["payout_all"] = v["payout"] + v["non_total"]
-        v.update(order_prices.period(order_days, a, b))
+        if order_days is not None:
+            v.update(order_prices.period(order_days, a, b))
         return v
 
     cols = [agg(a, b) for _, a, b in per]
+    if unit_only:
+        return {"cols": cols}
     tot = agg(lo, hi)
 
     def ad_block(pref: str, title: str, extra: bool = False):
@@ -455,7 +476,7 @@ def unit(c, shop: int, p1: tuple[date, date], p2: tuple[date, date], skus: list[
     per = [("Период 1", *p1), ("Период 2", *p2)]
     rows = []
     for sku in sold:
-        r = compute(cc, shop, "day", min(p1[0], p2[0]), max(p1[1], p2[1]), [sku], per=per)
+        r = compute(cc, shop, "day", min(p1[0], p2[0]), max(p1[1], p2[1]), [sku], per=per, unit_only=True)
         nm = names.get(sku) or {}
         both = [(lab, v) for lab, v in zip(("Период 1", "Период 2"), r["cols"])]
         tot = defaultdict(float)

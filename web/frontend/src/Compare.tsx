@@ -4,6 +4,8 @@ import { api, http } from "./api";
 import { Logo } from "./Logo";
 import { Slides } from "./PhotoFunnel";
 
+const SVG_CHART = { renderer: "svg" as const };
+
 type M = { cur: number | string | null; prev: number | string | null };
 type Card = { nm_id: number; title?: string; brand?: string; subject?: string; category?: string; created?: string; metrics: Record<string, M> };
 type Q = { query: string; nm_id: number; freq: number | null; pos: number | null; clicks: number | null; carts: number | null; orders: number | null;
@@ -89,10 +91,10 @@ function Charts({ c }: { c: Full }) {
       <div className="board-bar"><b>График</b>
         <select value={metric} onChange={(e) => setMetric(e.target.value)}>{numeric.map((l) => <option key={l} value={l}>{l}</option>)}</select>
         <span className="hint">карточки рядом, текущий и прошлый период</span></div>
-      <ReactECharts option={opt} style={{ height: 320 }} notMerge />
+      <ReactECharts opts={SVG_CHART} option={opt} style={{ height: 320 }} notMerge />
       <div className="board-bar"><b>Переходы из поиска по главным запросам</b>
         <select value={qn} onChange={(e) => setQn(Number(e.target.value))}>{[10, 20, 30].map((x) => <option key={x} value={x}>топ-{x} по частотности</option>)}</select></div>
-      <ReactECharts option={opt2} style={{ height: Math.max(300, qn * 26) }} notMerge />
+      <ReactECharts opts={SVG_CHART} option={opt2} style={{ height: Math.max(300, qn * 26) }} notMerge />
     </div>
   );
 }

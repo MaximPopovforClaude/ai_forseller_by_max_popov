@@ -3,8 +3,8 @@ import { useRef, useState } from "react";
 /** Над листом «Себестоимость»: загрузка файлом или ссылкой на Google-таблицу, фильтр «не задана» . */
 type Res = { updated: number; same: number; unknown: number; unknown_list: string[]; bad: number; total: number; valid_from: string; by: string };
 
-export function CostBar({ shop, missing, total, onlyMissing, setOnlyMissing, onDone }: {
-  shop: number; missing: number; total: number; onlyMissing: boolean; setOnlyMissing: (v: boolean) => void; onDone: () => void }) {
+export function CostBar({ shop, detmir=false, missing, total, onlyMissing, setOnlyMissing, onDone }: {
+  shop: number; detmir?: boolean; missing: number; total: number; onlyMissing: boolean; setOnlyMissing: (v: boolean) => void; onDone: () => void }) {
   const today = new Date().toISOString().slice(0, 10);
   const [vf, setVf] = useState(today);
   const [url, setUrl] = useState("");
@@ -48,9 +48,9 @@ export function CostBar({ shop, missing, total, onlyMissing, setOnlyMissing, onD
         {msg && <span className="ok">{msg}</span>}
       </div>
       {err && <div className="err">{err}</div>}
-      <div className="hint">В файле или таблице нужны столбец артикула («Артикул WB», nmId или SKU — либо «Артикул продавца») и столбец «Себестоимость».
+      <div className="hint">В файле или таблице нужны {detmir?"штрихкод или SKU размера из каталога ДМ":"артикул WB, nmId, SKU или артикул продавца"} и столбец «Себестоимость».
         Google-таблица — с доступом «Все, у кого есть ссылка». Новая цена пишется с датой «Действует с», прошлые периоды не пересчитываются.
-        Изменить одну — двойной клик по ячейке.</div>
+        Изменить одно значение можно двойным кликом по ячейке.{detmir && " Дата такой правки — последний день выбранного периода."}</div>
     </div>
   );
 }

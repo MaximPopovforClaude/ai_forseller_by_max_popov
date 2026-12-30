@@ -262,10 +262,10 @@ def market_pack(c, tok: str, shop: int, n_articles: int = 3, call=None, only: li
         if only and art["nm_id"] not in only:
             continue
         item = {"vendor_code": art["vendor_code"], "nm_id": art["nm_id"], "title": art["title"], "queries": [], "competitors": [], "news": []}
-        kw = call("get_external_analytics", schema_name="external.products.keywords", params={"product_id": art["nm_id"], "period": 7}, max_rows=10) or {}
+        kw = call("product_report", schema_name="external.products.keywords", params={"product_id": art["nm_id"], "period": 7}, max_rows=10) or {}
         for r in kw.get("rows") or []:
             pos = [d.get("position") for d in r.get("dynamic") or []]
-            item["queries"].append({"query": r["keyword"]["name"], "frequency_30d": r["keyword"]["frequency"], "products_in_search": r["keyword"]["products"],
+            item["queries"].append({"query": r["keyword"]["name"], "frequency_30d": r["keyword"].get("frequency"), "products_in_search": r["keyword"].get("products"),
                                     "our_positions_7d": pos, "ads": r.get("is_advert")})
         if not item["queries"]:
             out.append(item)
@@ -276,11 +276,11 @@ def market_pack(c, tok: str, shop: int, n_articles: int = 3, call=None, only: li
                                                                                                                            
         subj = (c.execute("SELECT subject FROM nomenclature WHERE account_id=%s AND nm_id=%s", (shop, art["nm_id"])).fetchone() or {}).get("subject")
         rel = [x for x in item["queries"] if med(x["our_positions_7d"]) <= 100]
-        item["organic_weak"] = not rel                                                                                                
+        item["organic_weak"] = not rel if any(any(v is not None for v in x["our_positions_7d"]) for x in item["queries"]) else None                                                                                                
         stem = (subj or "")[:4].lower()
         rel = rel or [x for x in item["queries"] if stem and stem in x["query"].lower()] or item["queries"]
         q = rel[0]["query"]
-        top = call("get_external_analytics", schema_name="external.products.top", extra_fields="proceeds,orders,price,rating,reviews,subject",
+        top = call("product_report", schema_name="external.products.top", extra_fields="proceeds,orders,price,rating,reviews,subject",
                    params={"wb_search": q, "period": 30}, max_rows=20) or {}
         rows = [r for r in top.get("rows") or [] if int(r["id"]) not in own]
         rows = [r for r in rows if stem and str(r.get("subject") or "").lower().startswith(stem)]                                           
@@ -291,7 +291,7 @@ def market_pack(c, tok: str, shop: int, n_articles: int = 3, call=None, only: li
                                           "reviews": r.get("reviews"), "seller": r.get("seller"), "created": r.get("create_date")} for r in rows[:8]]
         comp = rows[:4]
         if comp:
-            det = call("get_external_analytics", schema_name="external.products.top",
+            det = call("product_report", schema_name="external.products.top",
                        extra_fields="proceeds,orders,price,old_price,discount,quantity,rating,reviews,reviews_diff,promos,ea_ads_count,lost_proceeds",
                        params={"product_ids": ",".join(str(r["id"]) for r in comp), "period": 30}, max_rows=10) or {}
             for r in det.get("rows") or []:
@@ -299,8 +299,10 @@ def market_pack(c, tok: str, shop: int, n_articles: int = 3, call=None, only: li
                                                                    "rating", "reviews", "reviews_diff", "ea_ads_count", "lost_proceeds", "create_date")}
                                            | {"promos": [p.get("promo_name") for p in r.get("promos") or []][-3:]})
         cutoff = (today_msk() - timedelta(days=60)).isoformat()
-        for s in list(dict.fromkeys(r.get("seller") for r in comp if r.get("seller")))[:3]:
-            sp = call("get_external_analytics", schema_name="external.products.top", extra_fields="proceeds,orders,price",
+                                                                         
+                                                                             
+        for s in list(dict.fromkeys(r["seller"] for r in comp if str(r.get("seller", "")).isdigit()))[:3]:
+            sp = call("product_report", schema_name="external.products.top", extra_fields="proceeds,orders,price",
                       params={"seller_ids": str(s), "period": 30}, max_rows=20) or {}
             new = [r for r in sp.get("rows") or [] if (r.get("create_date") or "") >= cutoff]
             item["news"].append({"seller": s, "products_shown": len(sp.get("rows") or []),

@@ -66,7 +66,7 @@ def _competitors(c, shop: int, nm: int, tok: str) -> list[dict]:
     mine = [{"id": int(r["comp_nm_id"]), "name": r["note"], "src": "наш список"} for r in
             c.execute("SELECT comp_nm_id, note FROM competitors WHERE account_id=%s AND nm_id=%s ORDER BY created_at", (shop, nm))]
     seen = {x["id"] for x in mine} | {nm}
-    res = market.products(c, tok, {"similar": nm, "period": 30}, "proceeds,orders", ttl_h=24)
+    res = market.suggest(c, shop, nm)
     sim = sorted(res.get("rows") or [], key=lambda r: -(r.get("proceeds") or 0))
     for r in sim:
         if len(mine) >= COMPS + 3:
@@ -80,12 +80,14 @@ def _competitors(c, shop: int, nm: int, tok: str) -> list[dict]:
 def _comp_keys(tok: str, ids: list[int]) -> list[dict]:
     rows, low = [], None
     for _ in range(KW_PAGES):
-        p = {"product_ids": ",".join(map(str, ids)), "period": 30, "ordering": "-frequency"}
+                                                                             
+                                                        
+        p = {"product_ids": ",".join(map(str, ids)), "ordering": "-frequency"}
         if len(ids) >= 4:
             p["percent_products__gte"] = 25                                                                           
         if low is not None:
             p["frequency__lte"] = low - 1
-        r = market._call(tok, "get_external_analytics", schema_name="external.keywords.list", params=p, extra_fields="count_products,percent_products")
+        r = market._call(tok, "product_report", schema_name="external.keywords.list", params=p, extra_fields="count_products,percent_products")
         page = (r or {}).get("rows") or []
         rows += page
         fr = [x.get("frequency") for x in page if x.get("frequency")]
@@ -96,7 +98,7 @@ def _comp_keys(tok: str, ids: list[int]) -> list[dict]:
 
 
 def _suggest(tok: str, phrase: str) -> list[tuple[str, int | None]]:
-    r = market._call(tok, "get_external_analytics", schema_name="external.keywords.suggestions", params={"keyword": phrase})
+    r = market._call(tok, "product_report", schema_name="external.keywords.suggestions", params={"keyword": phrase})
     d = (r or {}).get("data") or {}
     out = {}
     pa = d.get("phrases_analyses")
@@ -106,7 +108,7 @@ def _suggest(tok: str, phrase: str) -> list[tuple[str, int | None]]:
     elif isinstance(pa, list):
         for v in pa:
             if isinstance(v, dict) and (v.get("phrase") or v.get("name") or v.get("text")):
-                out[v.get("phrase") or v.get("name") or v.get("text")] = v.get("wb_count") or v.get("frequency")
+                out[v.get("phrase") or v.get("name") or v.get("text")] = v.get("wb_count") if v.get("wb_count") is not None else v.get("frequency")
     for grp in d.get("collector") or []:
         for k, tails in (grp or {}).items():
             for p in [k, *(tails or [])]:
@@ -137,7 +139,7 @@ def collect(c, shop: int, nm: int) -> dict:
     if ads:
         notes.append(f"Реклама за 30 дней: {len(ads)} кластеров")
     comps = []
-    tok = market.shop_token(c, shop)
+    tok = market.report_token(c, shop)
     if not tok:
         notes.append("Wildbox не подключён — ключей конкурентов и подсказок WB нет (Настройки аккаунта → Wildbox)")
     else:

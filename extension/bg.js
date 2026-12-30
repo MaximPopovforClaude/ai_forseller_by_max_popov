@@ -263,6 +263,8 @@ if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener(async ({name}) => {
     if (name !== alarm || (await chrome.storage.local.get("entry_auto")).entry_auto === false) return;
     const tabs = await chrome.tabs.query({url:"https://seller.wildberries.ru/*"});
+    // A cabinet can have idle tabs as well as a tab with a current WB session.
+    tabs.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
     for (const tab of tabs) {
       if (tab.id && !tab.discarded) await chrome.tabs.sendMessage(tab.id,{type:"entry_auto_tick"}).catch(()=>{});
     }

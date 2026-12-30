@@ -60,7 +60,7 @@ class StockAndKeywords(unittest.TestCase):
           CREATE TABLE query_months(workspace_id int,query text,month date,frequency numeric,fetched_at timestamptz DEFAULT now());
           CREATE TABLE wb_ad_daily_state(account_id int,advert_id bigint,day date,source text,data jsonb);
         ''')
-        for filename in ['048_news.sql','039_wb_ad_keywords.sql','175_stock_alerts.sql','177_keyword_evidence.sql']:
+        for filename in ['048_news.sql','039_wb_ad_keywords.sql','045_jam.sql','175_stock_alerts.sql','177_keyword_evidence.sql']:
             cls.db.raw(Path('stometric/migrations',filename).read_text())
         cls.db.raw("SET TIME ZONE 'Europe/Moscow';")
 
@@ -136,6 +136,9 @@ class StockAndKeywords(unittest.TestCase):
         rows=evidence(); m=rows[0]['new_value']['metrics']
         self.assertEqual((m['frequency'],m['views'],m['clicks'],m['orders'],m['spend'],m['days'],m['profit']),(1000,None,14,7,140,7,574))
         self.assertIs(m['candidate'],True);self.assertFalse(rows[1]['new_value']['metrics']['candidate'])
-        self.assertIn('Восстановлено',kw.board_fields(rows[0])['note'])
+        self.assertIs(m['history'],True)
+        note = kw.board_fields(rows[0])['note']
+        self.assertNotIn('Восстановлено из истории', note)
+        self.assertIn('клики 14 · заказы 7 · расход 140 ₽', note)
         c.raw('UPDATE wb_ad_kw_daily SET spend=999;');kw.restore(c,10)
         self.assertEqual(evidence(),rows)

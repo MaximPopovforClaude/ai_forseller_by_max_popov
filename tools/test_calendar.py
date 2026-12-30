@@ -98,11 +98,11 @@ class Standalone:
             values = iter(args)
             query = re.sub(r'%s', lambda _: sql.Literal(next(values)).as_string(), query)
         query = query.strip().rstrip(';')
-        aggregate = "SELECT json_build_object('rows',coalesce(json_agg(row_to_json(t)), '[]'::json))::text"
+        aggregate = "SELECT json_build_object('rows',coalesce(json_agg(row_to_json(fixture_row)), '[]'::json))::text"
         if query.startswith('SELECT'):
-            wrapper = f'{aggregate} FROM ({query}) t'
+            wrapper = f'{aggregate} FROM ({query}) AS fixture_row'
         elif 'RETURNING' in query:
-            wrapper = f'WITH t AS ({query}) {aggregate} FROM t'
+            wrapper = f'WITH t AS ({query}) {aggregate} FROM t AS fixture_row'
         else:
             self.raw(query + ';')
             return Cursor([])

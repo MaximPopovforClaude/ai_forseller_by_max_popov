@@ -1,8 +1,11 @@
-export type Shop = { id: number; name: string; title: string | null; workspace: string; role: string; marketplace?: "wb" | "ozon" | "ym" };
+import { clearIdentities, rememberScreenLabels } from "./screenIdentities";
+
+export type Shop = { id: number; name: string; title: string | null; workspace: string; role: string; marketplace?: "wb" | "ozon" | "ym" | "detmir" };
 export type Tab = { key: string; title: string; group: string; help?: string };
 export type Col = { field: string; title: string; type: string; group?: string; metric?: string; period?: string | null;
   stack?: { label: string; field: string; type: string; diff?: boolean }[] };
 export type TabData = {
+  as_of?: string;
   key: string;
   sort?: { field: string; desc: boolean };       // сортировка по умолчанию (строки уже отсортированы сервером)
   title: string;
@@ -27,9 +30,11 @@ export type TabData = {
   home?: boolean;
   ozon?: boolean; hint?: string;
   current?: Record<string, unknown>;
+  shop?: { marketplace?: string };
   regimes?: string[];
   heat?: string[][];
-  custom?: "query_heatmap" | "jam_deep" | "actions" | "prices" | "competitors" | "insights" | "planning" | "exclusions" | "staff" | "photos" | "rnp" | "news" | "entry" | "ext_costs" | "promo" | "hypotheses" | "seo" | "mrc" | "shelves";
+  board_days?: string[]; chart_days?: string[]; kinds?: import("./ActionDayCell").Kind[];
+  custom?: "detmir_board" | "query_heatmap" | "jam_deep" | "actions" | "prices" | "competitors" | "insights" | "planning" | "exclusions" | "staff" | "photos" | "rnp" | "news" | "entry" | "ext_costs" | "promo" | "hypotheses" | "seo" | "mrc" | "shelves";
   loading_status?: string;
   jam_deep?: { nm_id: number; from: string; to: string; days: string[]; missing_days: string[];
     period_from?: string; period_to?: string; daily_note?: string;
@@ -50,7 +55,7 @@ export type Invite = { id: string; email: string; role: string; shop_ids: number
 export type Article = { nm_id: number; vendor_code: string | null; title: string | null; subject: string | null; photo: string | null; orders_30d: number; grp?: string | null };
 export type Workspace = { id: number; name: string; role: string; plan: string };
 export type Me = { user: { id: number; email: string; name: string | null; superadmin: boolean; google_email?: string | null }; default_shop: number | null; shops: (Shop & { workspace_id: number })[];
-  workspaces: Workspace[]; tabs: Tab[]; oz_tabs: Tab[]; ym_tabs: Tab[]; hidden_tabs?: Record<string, string[]>; tabbar?: Record<string, string[]>; gsheet?: boolean; terms_need?: boolean; terms_version?: string; news_unread?: number };
+  workspaces: Workspace[]; tabs: Tab[]; oz_tabs: Tab[]; ym_tabs: Tab[]; dm_tabs?: Tab[]; hidden_tabs?: Record<string, string[]>; tabbar?: Record<string, string[]>; gsheet?: boolean; terms_need?: boolean; terms_version?: string; news_unread?: number };
 export type Member = { id: number; email: string; name: string | null; role: string; shop_ids: number[] | null; last_login_at: string | null; is_active: boolean; is_superadmin?: boolean };
 export type WorkspaceInfo = { id: number; name: string; created_at: string; role: string; role_title: string; roles: Record<string, string>; can_reset_passwords?: boolean; can_create_reset_link?: boolean;
   shops: { id: number; name: string; title: string | null; marketplace: string; is_active: boolean; created_at: string;
@@ -67,7 +72,10 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     const t = await r.json().catch(() => ({ detail: r.statusText }));
     throw Object.assign(new Error(t.detail || r.statusText), { status: r.status });
   }
-  return r.json();
+  const body = await r.json();
+  if (url === "/api/auth/logout") clearIdentities();
+  else if (!init?.method || init.method === "GET") rememberScreenLabels(body, url);
+  return body;
 }
 
 const J = (method: string, body?: unknown): RequestInit =>
@@ -97,7 +105,7 @@ export const api = {
   logout: () => req("/api/auth/logout", { method: "POST" }),
   setPref: (shop: number, key: string, value: unknown) =>
     req(`/api/shops/${shop}/prefs/${key}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value }) }),
-  setTax: (shop: number, v: { regime: string; rate: number; vat_rate: number; vat_deduct_wb: number; cost_vat?: boolean; valid_from?: string }) =>
+  setTax: (shop: number, v: TaxScenario & { valid_from?: string }) =>
     req(`/api/shops/${shop}/tax`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(v) }),
   setCost: (shop: number, nm_id: number, cost: number) =>
     req(`/api/shops/${shop}/cost`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nm_id, cost }) }),
@@ -157,11 +165,18 @@ export const api = {
   },
 };
 
-export type TabQ = { from: string; to: string; nm: string; group?: string; p1from?: string; p1to?: string; perUnit?: boolean; campaign?: string;
+export type TaxScenario = { regime: string; rate: number; vat_rate: number; vat_deduct_wb: number; cost_vat: boolean;
+  vat_mode?: "sale" | "purchase" | "both"; purchase_vat_rate?: number };
+export type PnlSelection = { months: number; scenario?: TaxScenario };
+export type TabQ = { pnl?: PnlSelection; from: string; to: string; nm: string; group?: string; p1from?: string; p1to?: string; perUnit?: boolean; campaign?: string;
   limit?: number; sort?: string; desc?: boolean; staff?: number | string | null; orderSource?: "funnel" | "statistics" };
 
 function tabQ(p: TabQ) {
     const q = new URLSearchParams({ date_from: p.from, date_to: p.to });
+    if (p.pnl) {
+      q.set("pnl_months", String(p.pnl.months));
+      if (p.pnl.scenario) q.set("pnl_scenario", JSON.stringify(p.pnl.scenario));
+    }
     if (p.orderSource) q.set("order_source", p.orderSource);
     if (p.group) q.set("group", p.group);
     if (p.p1from && p.p1to) { q.set("p1_from", p.p1from); q.set("p1_to", p.p1to); }

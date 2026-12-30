@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DaySpark as Spark } from "./DaySpark";
 import { api, http } from "./api";
 
 /** РНП — «рука на пульсе» (Version2 WB, по видео «Системы 10X»): итог кабинета и блок по каждому артикулу,
@@ -9,9 +10,9 @@ type Spark = Record<string, (number | null)[]>;
 type Block = { nm_id: number; vendor_code: string | null; title: string | null; brand: string | null; subject: string | null; photo: string | null;
   price: number | null; price_spp: number | null; buyout: number; buyout_own: boolean; loc: number | null; stock: number; fbs?: number; days_fbs?: number | null;
   days_left: number | null; days_left0: number | null; month: V; forecast: V; plan: V | null; plan_day: V | null; weeks: V[];
-  days: Record<string, V>; spark: Spark; bp_weeks: number[] | null };
+  days: Record<string, V>; spark: Spark; bp_periods?: string[]; bp_weeks: (number | null)[] | null };
 type Total = Omit<Block, "nm_id" | "vendor_code" | "title" | "brand" | "subject" | "photo" | "price" | "price_spp" | "buyout" | "buyout_own" | "bp_weeks"> & { articles: number };
-type Data = { error?: string; month: string; days: string[]; weeks: [string, string][]; current: boolean; elapsed: number; dim: number;
+type Data = { error?: string; month: string; spark_from?: string; days: string[]; weeks: [string, string][]; current: boolean; elapsed: number; dim: number;
   total: Total; blocks: Block[]; count: number; offset: number; page: number; has_plan: boolean; sorts: Record<string, string>;
   brands: string[]; subjects: string[]; buyout_shop: number; mp?: string; stale?: boolean; bonus?: boolean; cached_at?: string; tax_basis?: string };
 
@@ -33,27 +34,6 @@ const nf = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 });
 const f = (v: number | null | undefined, t: string) => v == null || !Number.isFinite(v) ? "" : t === "pct" ? (v * 100).toFixed(2).replace(".", ",") + "%" : nf.format(v);
 const MON = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
 const dd = (s: string) => `${s.slice(8, 10)}.${s.slice(5, 7)}`;
-
-/** Мини-график в строке (как SPARKLINE в таблице): столбики или линия; минус — красным. */
-function Spark({ vals, color, kind = "bar", w = 128, h = 40 }: { vals: (number | null)[]; color: string; kind?: "bar" | "line"; w?: number; h?: number }) {
-  const xs = vals.map((v) => (v == null || !Number.isFinite(v) ? null : v));
-  const nums = xs.filter((v): v is number => v != null);
-  if (!nums.length) return <svg width={w} height={h} />;
-  const hi = Math.max(0, ...nums), lo = Math.min(0, ...nums);
-  const rng = hi - lo || 1;
-  const y = (v: number) => h - 2 - ((v - lo) / rng) * (h - 4);
-  const step = w / xs.length;
-  if (kind === "line") {
-    const lo2 = Math.min(...nums), hi2 = Math.max(...nums), r2 = hi2 - lo2 || 1;
-    const pts = xs.map((v, i) => (v == null ? null : `${(i + 0.5) * step},${h - 3 - ((v - lo2) / r2) * (h - 6)}`)).filter(Boolean).join(" ");
-    return <svg width={w} height={h} className="rnp-spark"><polyline points={pts} fill="none" stroke={color} strokeWidth={1.4} /></svg>;
-  }
-  return <svg width={w} height={h} className="rnp-spark">
-    {xs.map((v, i) => v == null || v === 0 ? null :
-      <rect key={i} x={i * step + 0.5} width={Math.max(1, step - 1)} y={Math.min(y(v), y(0))} height={Math.max(1, Math.abs(y(v) - y(0)))}
-        fill={v < 0 ? "#dc2626" : color} />)}
-  </svg>;
-}
 
 const zone = (v: number | null | undefined, good: number, mid: number) =>
   v == null ? "" : v >= good ? "z-good" : v >= mid ? "z-mid" : "z-bad";
@@ -97,6 +77,11 @@ export function Rnp({ shop, hideChg = false, nm = "", staff = null }: { shop: nu
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const days = [...(data?.days || [])].reverse();   // свежий день слева 
+  const sparkDates = useMemo(() => {
+    if (!data?.spark_from) return [];
+    const start = Date.parse(data.spark_from + "T00:00:00Z");
+    return Array.from({ length: 30 }, (_, i) => new Date(start + i * 86400000).toISOString().slice(0,10));
+  }, [data?.spark_from]);
   const head = (
     <tr>
       <th className="rnp-sticky0">Фото</th><th className="rnp-sticky1">Карточка</th>
@@ -131,11 +116,11 @@ export function Rnp({ shop, hideChg = false, nm = "", staff = null }: { shop: nu
     left[5][3] += rows.length - ROWS.length;          // последняя ячейка слева тянется на строки бонусов
     const leftAt: Record<number, number> = { 0: 0, 2: 1, 3: 2, 4: 3, 6: 4, 7: 5 };
     const lsp: [number, React.ReactNode][] = isTotal
-      ? [[0, <Spark key="l" vals={(b.spark.loc || [])} color="#7c3aed" kind="line" />]]
-      : [[0, <Spark key="p" vals={b.spark.price_spp || []} color="#7c3aed" kind="line" />],
-         [2, <Spark key="b" vals={bb.bp_weeks || []} color="#d97706" kind="line" h={40} />],
-         [4, <Spark key="k" vals={b.spark.krrr || []} color="#16a34a" kind="line" />],
-         [6, <Spark key="m" vals={b.spark.margin_pre || []} color="#0891b2" kind="line" />]];
+      ? [[0, <Spark key="l" label="Локализация" dates={sparkDates} unit="%" vals={(b.spark.loc || [])} color="#7c3aed" kind="line" />]]
+      : [[0, <Spark key="p" label={ym ? "Средняя цена заказа" : "Цена с СПП"} dates={sparkDates} unit="₽" vals={b.spark.price_spp || []} color="#7c3aed" kind="line" />],
+         [2, <Spark key="b" label="Выкуп за неделю" dates={bb.bp_periods || []} unit="%" vals={bb.bp_weeks || []} color="#d97706" kind="line" h={40} />],
+         [4, <Spark key="k" label="КЭМ" dates={sparkDates} unit="%" vals={b.spark.krrr || []} color="#16a34a" kind="line" />],
+         [6, <Spark key="m" label="Маржа до ДРР" dates={sparkDates} unit="%" vals={b.spark.margin_pre || []} color="#0891b2" kind="line" />]];
     const lspLabel = isTotal ? ["Локализация"] : [ym ? "Средняя цена заказа" : "Цена с СПП", "% выкупа (нед.)", "КЭМ", "Маржа до ДРР"];
     return rows.map(([key, grp, sub, fmt, lessBetter, spk, col], i) => {
       const pd = b.plan_day?.[key], pm = b.plan?.[key], fc = b.forecast[key], fact = b.month[key];
@@ -173,7 +158,7 @@ export function Rnp({ shop, hideChg = false, nm = "", staff = null }: { shop: nu
           <td className={pctCls}>{pct == null ? "" : Math.round(pct * 100) + "%"}</td>
           <td className="rnp-fact">{f(fact, fmt)}</td>
           {i % 2 === 0 && <td rowSpan={2} className="rnp-sp">
-            {spk && <Spark vals={b.spark[spk] || []} color={col} kind={spk === "drr" ? "line" : "bar"} />}</td>}
+            {spk && <Spark dates={sparkDates} unit={spk === "drr" ? "%" : "₽"} label={spk === "drr" ? "ДРР" : grp} vals={b.spark[spk] || []} color={col} kind={spk === "drr" ? "line" : "bar"} />}</td>}
           <td>{f(w[0], fmt)}</td><td>{f(w[1], fmt)}</td><td>{f(w[2], fmt)}</td>
           {!hideChg && <td className={dynCls}>{dyn == null ? "" : f(dyn, fmt)}</td>}
           {showDays && days.map((d) => {
@@ -197,7 +182,7 @@ export function Rnp({ shop, hideChg = false, nm = "", staff = null }: { shop: nu
         <label>Бренд <select value={brand} onChange={(e) => setBrand(e.target.value)}><option value="">Все</option>
           {(data?.brands || []).map((x) => <option key={x}>{x}</option>)}</select></label>
         <label>Предмет <select value={subject} onChange={(e) => setSubject(e.target.value)}><option value="">Все</option>
-          {(data?.subjects || []).map((x) => <option key={x}>{x}</option>)}</select></label>
+          {(data?.subjects || []).map((x) => <option data-screen-field="subject" key={x}>{x}</option>)}</select></label>
         <label>Группа / тег <select value={group} onChange={(e) => setGroup(e.target.value)}><option value="">Все</option>
           {groups.map((g) => <option key={g.key} value={g.key}>{g.title}</option>)}</select></label>
         <label className="chk" title="«Хватит на»: учесть, что часть товара в пути к клиенту вернётся, и товар в пути от клиента">

@@ -1,3 +1,4 @@
+import { BriefImport } from "./BriefImport";
 import { ProductVideo } from "./ProductVideo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, http, type Article } from "./api";
@@ -55,7 +56,7 @@ function VideoGallery({shop,onBack}:{shop:number;onBack:()=>void}) {
       <video controls preload="none" src={url+"/"+r.id}/><a href={url+"/"+r.id+"?download=true"} download>Скачать MP4</a></article>)}</div>}</section>;
 }
 
-export function VisualBlock({ shop, videoEnabled=true }: { shop: number; videoEnabled?:boolean }) {
+export function VisualBlock({ shop, videoEnabled=true, initialProject }: { shop: number; videoEnabled?:boolean; initialProject?:number }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [pend, setPend] = useState(0);
   const [canEdit, setCanEdit] = useState(false);
@@ -64,12 +65,12 @@ export function VisualBlock({ shop, videoEnabled=true }: { shop: number; videoEn
   const [err, setErr] = useState("");
   const load = () => http.get<{ rows: Row[]; pending: number; can_edit: boolean }>(`/api/shops/${shop}/visual`)
     .then((r) => { setRows(r.rows); setPend(r.pending); setCanEdit(r.can_edit); }).catch((e) => setErr(e.message));
-  useEffect(() => { setPid(null); setView("list"); load(); }, [shop]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setPid(initialProject??null); setView("list"); load(); }, [shop, initialProject]);   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const go = (e: Event) => setPid((e as CustomEvent<number>).detail);
     window.addEventListener("ais:vis-open", go); return () => window.removeEventListener("ais:vis-open", go);
   }, []);
-  if (pid) return <Project videoEnabled={videoEnabled} key={pid} shop={shop} pid={pid} onBack={() => { setPid(null); load(); }} />;
+  if (pid) return <Project startBrief={pid===initialProject} videoEnabled={videoEnabled} key={pid} shop={shop} pid={pid} onBack={() => { setPid(null); load(); }} />;
   if (view === "new") return <NewProject shop={shop} onBack={() => setView("list")} onDone={(id) => { setView("list"); setPid(id); }} />;
   if (view === "base") return <Base shop={shop} onBack={() => setView("list")} onOpen={setPid} />;
   if (view === "brand") return <Brand shop={shop} onBack={() => setView("list")} />;
@@ -131,7 +132,7 @@ function NewProject({ shop, onBack, onDone }: { shop: number; onBack: () => void
   );
 }
 
-function Project({ shop, pid, onBack, videoEnabled }: { shop: number; pid: number; onBack: () => void; videoEnabled:boolean }) {
+function Project({ shop, pid, onBack, videoEnabled, startBrief }: { startBrief:boolean; shop: number; pid: number; onBack: () => void; videoEnabled:boolean }) {
   const paymentPending = useRef(false);
   const [s, setS] = useState<St | null>(null);
   const [err, setErr] = useState("");
@@ -142,7 +143,7 @@ function Project({ shop, pid, onBack, videoEnabled }: { shop: number; pid: numbe
   const [firstN, setFirstN] = useState(3);
   const [autoMods, setAutoMods] = useRenderSelection(`${shop}/${pid}`, s?.render_models);
   const [autoScope, setAutoScope] = useState<"all" | "first">("all");
-  const [tab, setTab] = useState<"src" | "comp" | "qa" | "goals" | "brief" | "render" | "photos" | "retouch" | "video">("src");
+  const [tab, setTab] = useState<"src" | "comp" | "qa" | "goals" | "brief" | "render" | "photos" | "retouch" | "video">(startBrief?"brief":"src");
   const url = `/api/shops/${shop}/visual/${pid}`;
   const load = () => http.get<St>(url).then(setS).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, [url]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -215,6 +216,8 @@ function Project({ shop, pid, onBack, videoEnabled }: { shop: number; pid: numbe
       {msg && <div className="ok">{msg}</div>}
       {s.can_edit && ["src","brief","render","video"].includes(tab) && p.source_mode && <fieldset disabled={busy || running}>
         <legend>Фото для отрисовки слайдов и видео</legend>
+        {tab!=="src" && <><label className="vis-up">Загрузить фото товара<input type="file" accept="image/*" multiple hidden onChange={e=>upload(e.target.files,"source")}/></label>{" "}
+          {p.nm_id && <button onClick={fromCard}>Добавить фото карточки для выбора</button>}</>}
         <select aria-label="Какие исходники использовать" value={p.source_mode} onChange={e=>changePolicy(e.target.value,p.source_ids||[])}>
           {p.source_mode==="legacy" && <option value="legacy">Исходники прежнего проекта</option>}
           <option value="uploaded">Только загруженные мной фото</option><option value="selected">Только выбранные исходники</option>
@@ -430,17 +433,12 @@ function BriefView({ shop, s, setS, url, run, running, fail, ok, toRender }: { s
   const h = cur?.header || {};
   return (<>
     <div className="acc-box"><b>4. ТЗ на отрисовку</b>{" "}
-      {s.can_edit && <label>Загрузить своё ТЗ (.txt, один слайд или разделы «Слайд 1», «Слайд 2»)
-        <input aria-label="Файл ТЗ слайдов" type="file" accept=".txt,text/plain" disabled={running} onChange={async e=>{
-          const f=e.target.files?.[0]; e.target.value=""; if(!f)return;
-          try {
-            if(f.size>200000)throw new Error("Файл ТЗ больше 200 КБ");
-            const slides=(await f.text()).split(/^\s*Слайд\s+\d+\s*[:.\-–—]?\s*/gim).map(x=>x.trim()).filter(Boolean);
+      {s.can_edit && <BriefImport project={url} label="слайдов" limit={200000} disabled={running} fail={fail} save={async text=>{
+            const slides=text.split(/^\s*Слайд\s+\d+\s*[:.\-–—]?\s*/gim).map(x=>x.trim()).filter(Boolean);
             if(!slides.length || slides.length>30 || slides.some(x=>x.length>5000))throw new Error("Нужно 1–30 слайдов, до 5000 знаков на слайд");
             const data={header:{},first_slides:[{variant:1,prompt:slides[0],composition:slides[0]}],slides:slides.slice(1).map(prompt=>({prompt,composition:prompt}))};
-            setS(await http.put<St>(url+"/brief",{data}));setD(null);ok("ТЗ из файла сохранено");
-          }catch(e){fail(e as Error);}
-        }}/></label>}
+            setS(await http.put<St>(url+"/brief",{data}));setD(null);ok("ТЗ сохранено");
+      }}/>}
       {s.can_edit && s.ai && <button disabled={running} onClick={() => run(["brief"])}>{b ? "🔄 Собрать новую версию" : "✨ Собрать ТЗ"}</button>}
       {b && <> <span className="hint">версия {b.version} · {BST[b.state]} · {dt(b.updated_at)}</span>{" "}
         <a href={`/api/shops/${shop}/visual_brief/${b.id}/zip`}>⬇️ Скачать для дизайнера (ТЗ + исходники, архив)</a>{" "}
@@ -450,7 +448,7 @@ function BriefView({ shop, s, setS, url, run, running, fail, ok, toRender }: { s
         проверьте тексты и цифры и отправьте на согласование.</div>}
       {d && <div><button className="pri" onClick={save}>Сохранить правки ТЗ</button>
         {b && b.state !== "draft" && b.state !== "returned" && <span className="hint"> — сохранится новой версией</span>}</div>}
-      {!b && <div className="hint">Сначала шаги 1–3 (или «▶ Всё по порядку» сверху).</div>}
+      {!b && <div className="hint">Загрузите готовое ТЗ файлом или ссылкой. Разделы «Слайд 1», «Слайд 2» задают отдельные слайды.</div>}
       {b?.state === "returned" && <div className="t-bad">↩️ Вернули ({b.reviewed_by_name}): {b.review_comment}</div>}
       {b && (b.state === "draft" || b.state === "returned") && s.can_edit && !d && <div>
         <span className="hint">Согласует: {s.will_review.join(", ") || "некому — назначьте менеджера артикула"}.</span>{" "}

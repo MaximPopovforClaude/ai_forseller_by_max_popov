@@ -212,7 +212,23 @@ def _ozon(c, shop: int) -> bool:
 def showcase(c, shop: int) -> dict:
     """Витрина WB (showcase.py): цена с СПП и СПП % за последние сутки — {nm: row}."""
     return {r["nm_id"]: r for r in c.execute(
-        "SELECT nm_id, price, spp, checked_at FROM wb_showcase WHERE account_id=%s AND checked_at > now() - interval '1 day'", (shop,))}
+        "SELECT nm_id, price, spp, seller_price, checked_at FROM wb_showcase WHERE account_id=%s AND checked_at > now() - interval '1 day'", (shop,))}
+
+
+def club_prices(c, shop: int) -> dict:
+    """Цена WB Клуба до СПП из последнего снимка, если она одна для всех размеров."""
+    return {r["nm_id"]: r for r in c.execute("""
+        WITH recent AS (SELECT nm_id, max(snap_at) snap_at FROM prices_snap
+            WHERE account_id=%(shop)s AND snap_at > now() - interval '1 day' GROUP BY nm_id)
+        SELECT p.nm_id, min(p.discounted_price) seller, min(p.club_discounted_price) club
+        FROM recent JOIN prices_snap p USING (nm_id, snap_at)
+        WHERE p.account_id=%(shop)s GROUP BY p.nm_id
+        HAVING bool_and(coalesce(p.data->>'currencyIsoCode4217'='RUB',false))
+           AND count(*)=count(p.discounted_price) AND count(*)=count(p.club_discounted_price)
+           AND min(p.discounted_price)=max(p.discounted_price)
+           AND min(p.club_discounted_price)=max(p.club_discounted_price)
+           AND min(p.club_discounted_price)>0 AND min(p.club_discounted_price)<=min(p.discounted_price)
+        """, {"shop": shop})}
 
 
 def price_lab(c, shop: int) -> dict:
@@ -223,13 +239,17 @@ def price_lab(c, shop: int) -> dict:
     drafts = {r["nm_id"]: r for r in c.execute(
         "SELECT d.nm_id, d.price, d.updated_at, u.email FROM price_drafts d LEFT JOIN users u ON u.id=d.user_id WHERE account_id=%s", (shop,))}
     sc = showcase(c, shop)
+    clubs = club_prices(c, shop)
     rows = []
     for nm, r in _unit_inputs(c, shop).items():
         d, w = drafts.get(nm), sc.get(nm) or {}
+        club = clubs.get(nm) or {}
         rows.append({"nm_id": nm, "vendor_code": r["vendor_code"], "title": r["title"], "subject": r["subject"], "photo": r["photo"],
                      **unit_calc(r, other, float(d["price"]) if d else None),
                      "draft": float(d["price"]) if d else None, "draft_by": d and d["email"], "draft_at": d and d["updated_at"],
-                     "show_price": _f(w.get("price")), "show_spp": _f(w.get("spp")), "show_at": w.get("checked_at")})
+                     "show_price": _f(w.get("price")), "show_spp": _f(w.get("spp")), "show_at": w.get("checked_at"),
+                     "spp_matches": w.get("seller_price") is not None and w["seller_price"] == r["online"],
+                     "club_price": _f(club.get("club")) if club.get("seller") == r["online"] else None})
     rows.sort(key=lambda x: (-(x["stock"] or 0), x["vendor_code"] or ""))
     return {"other_pct": other, "rows": rows}
 
@@ -287,13 +307,15 @@ def day_cells(c, shop, df, dt, *, nms=None, metric_nms=None, ads=False, prices=F
                           WHERE a.account_id=%s AND a.day BETWEEN %s AND %s ORDER BY a.created_at""", (shop, df, dt), "a.nm_id"):
         acts.setdefault(r["nm_id"], {}).setdefault(r["day"].isoformat(), []).append(
             {"id": r["id"], "kind": r["kind"], "value": r["value"], "note": r["note"], "who": r["who"], "user_id": r["user_id"], "created_at": r.get("created_at")})
-    from .keyword_evidence import board_fields
-    for r in read("""SELECT id, nm_id, (detected_at AT TIME ZONE 'Europe/Moscow')::date d, kind, field, old_value, new_value, detected_at, wb_updated_at
+    from .keyword_evidence import board_fields, later_frequencies
+    changes = list(read("""SELECT id, nm_id, (detected_at AT TIME ZONE 'Europe/Moscow')::date d, kind, field, old_value, new_value, detected_at, wb_updated_at
                           FROM card_changes WHERE account_id=%s AND (detected_at AT TIME ZONE 'Europe/Moscow')::date BETWEEN %s AND %s
-                          ORDER BY detected_at""", (shop, df, dt)):
+                          ORDER BY detected_at""", (shop, df, dt)))
+    frequencies = later_frequencies(c,shop,changes)
+    for r in changes:
         acts.setdefault(r["nm_id"], {}).setdefault(r["d"].isoformat(), []).append(
             {"id": f"c{r['id']}", "kind": "auto:" + r["kind"], "value": change_label(r), "auto": True, "color": change_color(r),
-             "detected_at": r.get("detected_at"), "wb_updated_at": r.get("wb_updated_at"), **board_fields(r)})
+             "detected_at": r.get("detected_at"), "wb_updated_at": r.get("wb_updated_at"), **board_fields(r,frequencies)})
     for r in read("SELECT nm_id, day, promos FROM wb_promo_days WHERE account_id=%s AND day BETWEEN %s AND %s", (shop, df, dt)):
         acts.setdefault(r["nm_id"], {}).setdefault(r["day"].isoformat(), []).append(                                                    
             {"id": f"p{r['nm_id']}_{r['day']:%Y%m%d}", "kind": "auto:promo_day", "value": "В акции: " + ", ".join(sorted(r["promos"])), "auto": True})
@@ -313,10 +335,10 @@ def day_cells(c, shop, df, dt, *, nms=None, metric_nms=None, ads=False, prices=F
                            (shop, df, dt)):
             if r["s"]:
                 osum_day.setdefault(r["nm_id"], {})[r["day"].isoformat()] = float(r["s"])
-    price_days, spp_days = {}, {}
+    price_days, spp_days, before_spp_days = {}, {}, {}
     if prices:
         from .action_charts import daily_prices
-        price_days = daily_prices(c, shop, df, dt, nms, percentages=spp_days)
+        price_days = daily_prices(c, shop, df, dt, nms, percentages=spp_days, before_spp=before_spp_days)
     metrics = {}
     if ad_metrics:
         from . import action_ads
@@ -325,7 +347,8 @@ def day_cells(c, shop, df, dt, *, nms=None, metric_nms=None, ads=False, prices=F
     ids = set(nms or []) | set(metric_nms or []) | set(orders) | set(acts) | set(ad_day) | set(price_days) | set(metrics)
     return {nm: {
         "orders": orders.get(nm, {}), "actions": acts.get(nm, {}),
-        **({"price_spp_days": price_days.get(nm, {}), "spp_days": spp_days.get(nm, {})} if prices else {}),
+        **({"price_spp_days": price_days.get(nm, {}), "price_before_spp_days": before_spp_days.get(nm, {}),
+            "spp_days": spp_days.get(nm, {})} if prices else {}),
         **({"ad_metrics": metrics.get(nm, {})} if ad_metrics else {}),
         **({"ads": {d: {**v, "osum": osum_day.get(nm, {}).get(d)} for d, v in ad_day.get(nm, {}).items()}} if ads else {}),
     } for nm in ids}

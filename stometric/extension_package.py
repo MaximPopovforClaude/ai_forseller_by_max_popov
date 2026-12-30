@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit
 import zipfile
 
-VERSION = '0.2.12'
+VERSION = '0.2.13'
 FILES = ('manifest.json','bg.js','popup.js','popup.html','seller.js','review_points.js','wb.js','panel.css','brand.svg','README.md')
 
 

@@ -49,14 +49,15 @@ export function useEntryActions(shop: number, nm: string, periods: Period[]) {
     {enabled && <span className="hint">Нажмите ячейку над датой: действия, заказы, ДРР и реклама за этот день.</span>}
     {enabled && error && <div role="alert">Действия не загрузились: {error} <button className="btn" onClick={() => setAttempt(x => x + 1)}>Повторить загрузку действий</button></div>}
   </div>;
-  const cell = (day: string) => {
+  const cell = (day: string, entryOrders?:number|null) => {
     const acts = row?.actions[day] || [];
     const spend = row?.ad_metrics?.[day]?.all;
     const ad = row?.ads?.[day];
     return <button className="entry-action-day btn" disabled={!row} aria-label={`Действия за ${day}`} aria-haspopup="dialog"
       onClick={e => { origin.current = e.currentTarget; setOpened({ key, day }); }}>
       <b>{!row ? error ? "Нет данных действий" : "Загрузка действий…" : `Действия: ${acts.length}`}</b>
-      {row && <><span>Заказы: {row.orders[day] == null ? "—" : nf.format(row.orders[day])}</span>
+      {row && <><span>Заказы по воронке WB: {row.orders[day] == null ? "—" : nf.format(row.orders[day])}</span>
+        {entryOrders!=null && row.orders[day]!==entryOrders && <span>По точкам входа: {nf.format(entryOrders)}</span>}
         <span>Реклама: {spend?.spent == null ? "—" : nf.format(spend.spent) + " ₽" + (spend.partial?.includes("spent") ? " *" : "")}
           {ad?.osum && ad.all != null ? ` · ДРР ${nf1.format(ad.all / ad.osum * 100)} %` : ""}</span></>}
     </button>;

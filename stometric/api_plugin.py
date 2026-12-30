@@ -4,6 +4,7 @@ import io
 import json
 import re
 import zipfile
+from datetime import date
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -119,31 +120,43 @@ def trace(body: TraceIn, u=Depends(current_user), c=Depends(conn)):
 
 
 @router.post("/api/plugin/entry/{shop_id}")
-async def entry(shop_id: int, request: Request, name: str = "", u=Depends(current_user), c=Depends(conn)):
+async def entry(shop_id: int, request: Request, name: str = "", expected_day: date | None = None,
+                only_missing: bool = False, expected_shop: int | None = None, u=Depends(current_user), c=Depends(conn)):
     """shop_id=0 — магазин определить по артикулам отчёта (плагин качает из того кабинета, что открыт у пользователя)."""
     from . import entry as ent
     raw, name = await request.body(), (name or "plugin.xlsx")[:200]
+    parsed = None
     if not shop_id:
         try:
-            nms = {r["nm_id"] for r in ent.parse(raw, name)["rows"]}
+            parsed = ent.parse(raw, name, expected_day=expected_day)
+            nms = {r["nm_id"] for r in parsed["rows"]}
         except ent.EntryError as e:
             raise HTTPException(400, str(e)) from None
-        best = (0, 0)
+        matches = []
         for s in _shops(c, u):
             if s["marketplace"] == "wb" and auth.can(s["role"], "editor"):
                 n = c.execute("SELECT count(*) n FROM nomenclature WHERE account_id=%s AND nm_id = ANY(%s)", (s["id"], list(nms))).fetchone()["n"]
-                best = max(best, (n, s["id"]))
-        if not best[0]:
+                if n:
+                    matches.append((n, s["id"]))
+        if not matches:
             raise HTTPException(400, "Артикулы отчёта не нашлись ни в одном вашем магазине WB (с ролью «редактор» и выше)")
-        shop_id = best[1]
+        matches.sort(reverse=True)
+        if len(matches) > 1 and matches[0][0] == matches[1][0]:
+            raise HTTPException(400, "По артикулам подходят несколько магазинов. Загрузите файл в нужном магазине на сайте.")
+        shop_id = matches[0][1]
+    if expected_shop is not None and shop_id != expected_shop:
+        raise HTTPException(409, "Файл относится к другому магазину. Проверьте выбранный кабинет WB.")
     if not auth.can(auth.shop_role(c, u, shop_id), "editor"):
         raise HTTPException(403, "Нужна роль «редактор» или выше в этом магазине")
     acc = c.execute("SELECT id, workspace_id, title FROM accounts WHERE id=%s", (shop_id,)).fetchone()
     try:
-        r = ent.save(c, shop_id, u["id"], raw, name)
+        r = ent.save(c, shop_id, u["id"], raw, name, expected_day=expected_day, only_missing=only_missing, parsed=parsed)
     except ent.EntryError as e:
         c.rollback()
         raise HTTPException(400, str(e)) from None
+    if r.get("skipped"):
+        c.commit()
+        return jsonable_encoder({"ok": True, "shop": acc["title"], "shop_id": shop_id, **r})
     _audit(c, u, acc["workspace_id"], "entry_points/plugin", {"shop": shop_id, "period": f"{r['d_from']}..{r['d_to']}", "rows": r["rows"]})
     c.commit()
     return jsonable_encoder({"ok": True, "shop": acc["title"], "shop_id": shop_id, **{k: r[k] for k in ("d_from", "d_to", "rows")}})
@@ -157,7 +170,7 @@ def entry_days(u=Depends(current_user), c=Depends(conn)):
     from .entry_coverage import daily_days, expected_days
     today = today_msk()
     days = expected_days(today, 120)
-    out = daily_days(c, ids, days[-1], days[0])
+    out = daily_days(c, ids, days[-1], days[0], finalized_only=True)
     return jsonable_encoder({"days": {shop: sorted(have) for shop, have in out.items()}, "shops": ids,
                              "expected_days": expected_days(today)})
 

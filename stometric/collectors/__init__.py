@@ -103,14 +103,14 @@ def _run(ctx: Ctx, name: str, fn) -> dict:
         cur0 = ctx.state(name)
         if not loadplan.night():
             ctx.shallow = True                                                    
-        elif cur0.get("deep_pending") and name != "ad_stats":                                                      
+        elif cur0.get("deep_pending") and name not in {"ad_stats", "funnel_days"}:                                                      
             ctx.save_state(name, {"deep_running": True})
     try:
         res = fn(ctx)
         cur = res.pop("cursor", None)
         if isinstance(cur, dict) and name in loadplan.DEEP and loadplan.is_big(ctx.c, ctx.acc["id"]):
             cur = dict(cur)
-            if ctx.shallow and name != "ad_stats":
+            if ctx.shallow and name not in {"ad_stats", "funnel_days"}:
                 cur["deep_pending"] = True
             elif name in loadplan.MULTI_RUN and not cur.get("backfilled") and ctx.state(name).get("deep_running"):
                 cur["deep_running"] = True
@@ -118,14 +118,17 @@ def _run(ctx: Ctx, name: str, fn) -> dict:
         return {"collector": name, "ok": True, **({"shallow": True} if ctx.shallow else {}), **res}
     except RateLimited as e:
         ctx.c.rollback()
-                                                                               
-                                                                                
+                                                                                                 
         cur = None
-        if name == 'jam_daily':
+        if name in {'jam_daily', 'funnel_days'}:
             cur = {**ctx.state(name), 'backfilled':False, 'retry_after':e.until.isoformat()}
         ctx.save_state(name, cur, ok=False, error=str(e))
         return {"collector": name, "ok": False, "rate_limited": True, "error": str(e)}
     except Exception as e:                                                       
         ctx.c.rollback()
-        ctx.save_state(name, None, ok=False, error=f"{type(e).__name__}: {e}"[:1000])
+        cur = None
+        if name == "funnel_days":
+            cur = ctx.state(name)
+            cur.pop("retry_after", None)
+        ctx.save_state(name, cur, ok=False, error=f"{type(e).__name__}: {e}"[:1000])
         return {"collector": name, "ok": False, "error": f"{type(e).__name__}: {e}"[:500], "trace": traceback.format_exc()[-1500:]}

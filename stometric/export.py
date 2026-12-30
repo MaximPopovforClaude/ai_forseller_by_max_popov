@@ -83,6 +83,13 @@ def build(res: dict, fields: list[str] | None = None, title: str = "") -> bytes:
         by = {c["field"]: c for c in cols}
         cols = [by[f] for f in fields if f in by] or cols
     rows = res.get("rows") or []
+    details = {}
+    if res.get("layout") == "sheet":
+        details = next((row["order_profit_details"] for row in rows
+                        if isinstance(row, dict) and row.get("order_profit_details")), {})
+    visible = {c["field"]: details[c["field"]] for c in cols if c["field"] in details}
+    if visible and not any(c["field"] == "label" for c in cols):
+        cols.insert(0, {"field": "label", "title": "Показатели", "type": "label"})
     total = res.get("total_row")
     colors = res.get("cell_colors") or {}
 
@@ -135,6 +142,23 @@ def build(res: dict, fields: list[str] | None = None, title: str = "") -> bytes:
         r += 1
     if total:
         put(r, total, bold=True)
+                                                                                      
+    if visible:
+        r += 1
+        for label, kind, value in (
+            ("Частичная прибыль по заказам после налога, ₽", "money", lambda d: d["value"]),
+            ("Частичная прибыль по заказам после налога, %", "pct", lambda d: d["pct"]),
+            ("Учтено заказов в расчёте за период", "text",
+             lambda d: f'{d["known"]} из {d["total"]}' if d["total"] is not None else "Нет отчёта"),
+            ("Не хватает данных", "text", lambda d: ", ".join(x["label"] for x in d["reasons"])),
+            ("Примеры артикулов WB", "text", lambda d: ", ".join(str(x["nm_id"]) for x in d["examples"])),
+        ):
+            put(r, {"label": label, "fmt": kind, **{key: value(d) for key, d in visible.items()}})
+            if kind == "text":
+                for cell in ws[r]:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+                ws.row_dimensions[r].height = 70
+            r += 1
 
     for j, c in enumerate(cols, 1):                                                   
         t = c.get("type") or "text"

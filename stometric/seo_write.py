@@ -113,39 +113,44 @@ def write(c, shop: int, nm: int, uid: int, note: str | None = None) -> dict:
     d = cards.draft_open(c, shop, nm, uid)
     c.commit()
     prompt = _context(c, shop, nm, d, main, core, keyrows, note) + "\n\nЗАДАЧА: напиши новое уникальное название и описание по правилам." + FORMAT
-    best, chk = None, None
-    for i in range(TRIES):
-        out = _ask(acc["key"], prompt)
-        title = (out.get("title") or "").replace("—", "-").replace("–", "-").strip()
-        desc = (out.get("description") or "").replace("—", "-").replace("–", "-").strip()
-        if not desc:
-            continue
-        if len(title) > cards.TITLE_MAX:
-            title = title[:cards.TITLE_MAX].rsplit(" ", 1)[0]
-        k = check(title, desc, main, core, comp_texts)
-        if best is None or (k["ok"], k["coverage"], k["main_in_lead"], k["len_ok"]) > (chk["ok"], chk["coverage"], chk["main_in_lead"], chk["len_ok"]):
-            best, chk = {"title": title, "description": desc, "summary": out.get("summary") or ""}, k
-        if k["ok"]:
-            break
-        fix = []
-        if k["missing"]:
-            fix.append("нет дословно этих ключей: " + "; ".join(f"«{p}»" for p in k["missing"]))
-        if not k["main_in_lead"]:
-            fix.append(f"главный ключ «{main}» должен дословно стоять в первых двух предложениях описания")
-        if not DESC_MIN <= k["desc_len"] <= DESC_MAX:
-            fix.append(f"длина описания {k['desc_len']} знаков, нужно {DESC_MIN}-{DESC_MAX}")
-        for x in k.get("copies") or []:
-            if x["share"] >= 5:
-                fix.append("совпадает с описанием конкурента, перефразируй: " + "; ".join(f"«{e}»" for e in x["examples"]))
-        prompt = (_context(c, shop, nm, d, main, core, keyrows, note) + f"\n\nТВОЙ ВАРИАНТ:\nНазвание: {title}\nОписание:\n{desc}\n\n"
-                  "ПРОВЕРКА НАШЛА: " + "; ".join(fix) + ". Исправь только это, остальное сохрани." + FORMAT)
-    if not best:
-        raise actions.ActionDenied("Нейросеть не вернула текст — попробуйте ещё раз")
-    why = f"SEO по ядру: покрытие ключей {chk['coverage']} %" + (f", главный ключ «{main}» в начале" if chk["main_in_lead"] else "")
-    d = cards.draft_set(c, shop, nm, "title", best["title"], uid, source="ai", note=why)
-    d = cards.draft_set(c, shop, nm, "description", best["description"], uid, source="ai", note=(best["summary"] or why)[:1500])
-    c.execute("UPDATE card_drafts SET seo=%s WHERE id=%s", (json.dumps({**chk, "core": core}, ensure_ascii=False), d["id"]))
-    c.commit()
+    from .platform_agents import for_route
+    with for_route(acc["key"], c, shop, "cards", "seo", actor_id=uid,
+                   target=str(nm), subject={"nm_id": nm}) as agent:
+        best, chk = None, None
+        for i in range(TRIES):
+            out = _ask(acc["key"], prompt)
+            title = (out.get("title") or "").replace("—", "-").replace("–", "-").strip()
+            desc = (out.get("description") or "").replace("—", "-").replace("–", "-").strip()
+            if not desc:
+                continue
+            if len(title) > cards.TITLE_MAX:
+                title = title[:cards.TITLE_MAX].rsplit(" ", 1)[0]
+            k = check(title, desc, main, core, comp_texts)
+            if best is None or (k["ok"], k["coverage"], k["main_in_lead"], k["len_ok"]) > (chk["ok"], chk["coverage"], chk["main_in_lead"], chk["len_ok"]):
+                best, chk = {"title": title, "description": desc, "summary": out.get("summary") or ""}, k
+            if k["ok"]:
+                break
+            fix = []
+            if k["missing"]:
+                fix.append("нет дословно этих ключей: " + "; ".join(f"«{p}»" for p in k["missing"]))
+            if not k["main_in_lead"]:
+                fix.append(f"главный ключ «{main}» должен дословно стоять в первых двух предложениях описания")
+            if not DESC_MIN <= k["desc_len"] <= DESC_MAX:
+                fix.append(f"длина описания {k['desc_len']} знаков, нужно {DESC_MIN}-{DESC_MAX}")
+            for x in k.get("copies") or []:
+                if x["share"] >= 5:
+                    fix.append("совпадает с описанием конкурента, перефразируй: " + "; ".join(f"«{e}»" for e in x["examples"]))
+            prompt = (_context(c, shop, nm, d, main, core, keyrows, note) + f"\n\nТВОЙ ВАРИАНТ:\nНазвание: {title}\nОписание:\n{desc}\n\n"
+                      "ПРОВЕРКА НАШЛА: " + "; ".join(fix) + ". Исправь только это, остальное сохрани." + FORMAT)
+        if not best:
+            raise actions.ActionDenied("Нейросеть не вернула текст — попробуйте ещё раз")
+        why = f"SEO по ядру: покрытие ключей {chk['coverage']} %" + (f", главный ключ «{main}» в начале" if chk["main_in_lead"] else "")
+        d = cards.draft_set(c, shop, nm, "title", best["title"], uid, source="ai", note=why)
+        d = cards.draft_set(c, shop, nm, "description", best["description"], uid, source="ai", note=(best["summary"] or why)[:1500])
+        c.execute("UPDATE card_drafts SET seo=%s WHERE id=%s", (json.dumps({**chk, "core": core}, ensure_ascii=False), d["id"]))
+        c.commit()
+        if agent:
+            agent.result({"draft_id": d["id"]})
     return {"draft_id": d["id"], "check": chk, "summary": best["summary"]}
 
 

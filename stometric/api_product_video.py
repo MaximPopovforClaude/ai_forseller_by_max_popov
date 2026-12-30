@@ -130,16 +130,17 @@ def import_brief(shop:int,pid:int,body:ImportBrief,u=Depends(current_user),c=Dep
     project(c,u,shop,pid,True)
     row = call(video.editable,c,pid,body.revision)
     contents = call(video.text_field,body.text,"ТЗ")
-    if body.kind not in ('cover','main'):
+    if body.kind not in ('cover','main','full'):
         raise HTTPException(400,"Выберите назначение ТЗ")
     cover = body.kind=='cover'
+    use_as_cover = cover or (body.kind=='full' and not row['clips'].get('0',{}).get('file'))
     if any(not item.get('file') for item in row['clips'].values()):
         raise HTTPException(409,"Дождитесь результата отправленных сцен")
-    clips = {} if cover else {k:v for k,v in row['clips'].items() if k=='0'}
+    clips = {} if use_as_cover else {k:v for k,v in row['clips'].items() if k=='0'}
     c.execute("""UPDATE vis_video_projects SET brief=%s,cover_seconds=%s,script_notes=%s,analysis=%s,scenes='[]',clips=%s,
                  main_file=NULL,final_file=NULL,funnel=NULL,state='idle',stage=%s,problem=NULL,revision=revision+1
-                 WHERE project_id=%s""",(contents if cover else row['brief'],body.cover_seconds if cover else row['cover_seconds'],
-                 row['script_notes'] if cover else contents,None if cover else row['analysis'],json.dumps(clips),
+                 WHERE project_id=%s""",(contents if use_as_cover else row['brief'],body.cover_seconds if use_as_cover else row['cover_seconds'],
+                 row['script_notes'] if cover else contents,None if use_as_cover else row['analysis'],json.dumps(clips),
                  'Загружено ТЗ обложки' if cover else 'Загружено ТЗ основной части',pid))
     audit(c,u,shop,pid,'brief_file')
     return {'ok':True}

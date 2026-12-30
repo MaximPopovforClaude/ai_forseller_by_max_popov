@@ -63,8 +63,9 @@ def compute(c, shop: int, date_from=None, date_to=None) -> list[dict]:
     costs = defaultdict(list)
     for r in c.execute("SELECT nm_id, valid_from, cost FROM cost_price WHERE account_id=%(a)s ORDER BY nm_id, valid_from", P):
         costs[r["nm_id"]].append((r["valid_from"], float(r["cost"])))
-    tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%(a)s ORDER BY valid_from DESC LIMIT 1", P).fetchone()
-    vat_rate = float(tax["vat_rate"]) if tax else 0.0
+    from .. import vat
+    history = c.execute("SELECT * FROM tax_settings WHERE account_id=%(a)s ORDER BY valid_from", P).fetchall()
+    rates = {}
     groups: dict = {}
     cur = c.cursor(name=f"real_week_{shop}")                                                                                            
     cur.itersize = 20000
@@ -126,8 +127,14 @@ def compute(c, shop: int, date_from=None, date_to=None) -> list[dict]:
         g["cost"] = round(cu * g["qty"], 2) if cu is not None else None
         g["log_sales_avg"] = round(g["log_sales"] / g["deliveries"], 3) if g["deliveries"] else 0
         g["log_returns_avg"] = round(g["log_returns"] / g["returns"], 3) if g["returns"] else 0
-        g["vat"] = round(g["retail_amount"] * vat_rate / (1 + vat_rate), 2) if vat_rate else 0
-        g["vat_deduct"] = 0
+        day = g["date_to"]
+        if day not in rates:
+            setting = vat.at(history, day or "")
+            output, purchase, _ = vat.fractions(setting)
+            rates[day] = output, purchase if setting.get("vat_mode") else 0
+        output, purchase = rates[day]
+        g["vat"] = round(g["retail_amount"] * output, 2)
+        g["vat_deduct"] = round((g["cost"] or 0) * purchase, 2)
         out.append(g)
     return sorted(out, key=lambda r: (r["date_from"] or "", r["vendor_code"] or "", r["oper"]), reverse=True)
 
@@ -145,7 +152,7 @@ def cached(c, shop: int, date_from=None, date_to=None) -> list[dict]:
     return [r["data"] for r in rows]
 
 
-def weekly_deliveries(c, shop: int, nm_ids: list[int] | None = None) -> list[dict]:
+def weekly_deliveries(c, shop: int, nm_ids: list[int] | None = None, first=None, last=None) -> list[dict]:
     """Доставки и возвраты по неделям отчёта (для % выкупа) — суммой в базе, без разбора всего агрегата (главная тормозила, 28.10)."""
     if not c.execute("SELECT 1 FROM agg_state WHERE account_id=%s AND name='real_week'", (shop,)).fetchone():
         wk = defaultdict(lambda: [0.0, 0.0])
@@ -156,5 +163,6 @@ def weekly_deliveries(c, shop: int, nm_ids: list[int] | None = None) -> list[dic
         return [{"date_from": a, "date_to": b, "deliveries": d, "returns": r} for (a, b), (d, r) in wk.items()]
     return c.execute("""SELECT data->>'date_from' date_from, data->>'date_to' date_to,
                                sum(coalesce((data->>'deliveries')::numeric, 0))::float deliveries, sum(coalesce((data->>'returns')::numeric, 0))::float returns
-                        FROM agg_real_week WHERE account_id=%s AND (%s::bigint[] IS NULL OR (data->>'nm_id')::bigint = ANY(%s))
-                        GROUP BY 1, 2""", (shop, nm_ids, nm_ids)).fetchall()
+                        FROM agg_real_week WHERE account_id=%s AND (%s::date IS NULL OR date_from >= %s)
+                          AND (%s::date IS NULL OR date_from <= %s) AND (%s::bigint[] IS NULL OR (data->>'nm_id')::bigint = ANY(%s))
+                        GROUP BY 1, 2""", (shop, first, first, last, last, nm_ids, nm_ids)).fetchall()

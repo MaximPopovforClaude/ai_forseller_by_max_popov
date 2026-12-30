@@ -105,15 +105,32 @@ def transaction_parts(t: dict) -> dict[int, tuple[float, float]]:
     return {sku: (q, weights.get(sku, 0) / total if total else 0.0) for sku, q in quantity.items()}
 
 
-def _commission(c, shop: int) -> dict:
+def _commission(c, shop: int, *, incomplete=None) -> dict:
     """sku → (% комиссии FBO, % FBS, логистика FBO ₽/шт, FBS ₽/шт) из карточки товара Ozon (поле commissions)."""
     out = {}
-    for r in c.execute("SELECT sku, raw->'commissions' com FROM oz_products WHERE account_id=%s AND sku IS NOT NULL", (shop,)):
-        d = {}
+    for r in c.execute("""SELECT p.sku, p.raw->'commissions' com, pr.raw->'commissions' price_fees
+                          FROM oz_products p LEFT JOIN oz_prices pr USING(account_id,product_id)
+                          WHERE p.account_id=%s AND p.sku IS NOT NULL""", (shop,)):
+        tariffs = {}
         for x in r["com"] or []:
-            sch = str(x.get("sale_schema") or "").lower()
-            d[sch] = (float(x.get("percent") or 0), float(x.get("delivery_amount") or 0))
-        out[r["sku"]] = d
+            scheme = str(x.get("sale_schema") or "").lower()
+            tariffs[scheme] = (x.get("percent"), x.get("delivery_amount"))
+        if incomplete is not None:
+            price_fees = r.get("price_fees") or {}
+            for scheme in ("fbo", "fbs"):
+                pct, delivery = tariffs.get(scheme, (None, None))
+                if pct is None:
+                    pct = price_fees.get("sales_percent_" + scheme)
+                if delivery is None:
+                    line = [price_fees.get(scheme + "_direct_flow_trans_" + end + "_amount")
+                            for end in ("min", "max")]
+                    mile = price_fees.get(scheme + "_deliv_to_customer_amount")
+                    if all(x is not None for x in line) and mile is not None:
+                        delivery = sum(map(float, line)) / len(line) + float(mile)
+                if pct is None or delivery is None:
+                    incomplete.add((r["sku"], scheme))
+                tariffs[scheme] = pct, delivery
+        out[r["sku"]] = {scheme: (float(pc or 0), float(dl or 0)) for scheme, (pc, dl) in tariffs.items()}
     return out
 
 
@@ -144,7 +161,7 @@ ROWS = [
     ("ad_orders", "Реклама: заказы, шт", "int"),
     ("ad_money", "Реклама: сумма заказов, руб", "money"),
     ("o_tax", "Налог по заказам, руб", "money"),
-    ("o_profit", "Прибыль по заказам с учетом % выкупа (оценка), руб", "money"),
+    ("o_profit", "Оперативная прибыль по заказам с учётом выкупа, после налога (оценка), руб", "money"),
     ("o_profit_p", "Прибыль по заказам, % от суммы с учетом выкупа", "pct"),
     ("h", "ВЫКУПЫ И ОПЕРАТИВНАЯ ПРИБЫЛЬ (начисления Ozon)", "h"),
     ("b_qty", "Количество выкупов, шт", "int"),
@@ -179,11 +196,29 @@ ROWS = [
 ]
 
 
+def order_gap(v, reasons, unavailable, share, regime, rate, *, service_rate=None):
+    """Daily subset with all variable inputs. The day's Ozon ads are charged once."""
+    known = int(v["_known_qty"]) if not unavailable else 0
+    value = None
+    if known and not unavailable:
+        sales = v["_known_sum"] * share
+        fees = sales * service_rate if service_rate is not None else -v["_known_fees"] * share
+        before_tax = sales + fees - v["_known_cost"] * share
+        if service_rate is None:
+            before_tax += v["ads"]
+        tax = sales * rate if regime == "УСН доход" else max(before_tax, 0) * rate if regime == "УСН доходы-расходы" else 0
+        value = round(before_tax - tax, 2)
+    return {"value": value, "total": int(v["o_qty"]) or None, "known": known,
+            "reasons": list(dict.fromkeys([*unavailable, *sorted(reasons)]))}
+
+
 def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = None) -> dict:
     days = [d_to - timedelta(days=i) for i in range((d_to - d_from).days + 1)]
     lo = min(days) - timedelta(days=BUYOUT_LAG[1])
     cost = _costs(c, shop, d_to)
-    com = _commission(c, shop)
+    incomplete_tariffs = set()
+    gaps, missing = {}, defaultdict(set)
+    com = _commission(c, shop, incomplete=incomplete_tariffs)
     tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1",
                     (shop, d_to)).fetchone() or {"regime": "Другая СНО", "rate": 0}
     regime, rate = tax["regime"], float(tax["rate"] or 0)
@@ -202,14 +237,32 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
             continue
         q, s = float(p["qty"] or 0), float(p["qty"] or 0) * float(p["price"] or 0)
         cancelled = (p["status"] or "").startswith("cancel")
-        fin_q[p["order_day"]][0] += q
-        fin_q[p["order_day"]][1] += q if cancelled else 0
+        if cancelled or p["status"] == "delivered":
+            fin_q[p["order_day"]][0] += q
+            fin_q[p["order_day"]][1] += q if cancelled else 0
         if p["order_day"] < min(days):
             continue
         v = V[p["order_day"]]
         v["o_sum"] += s
         v["o_qty"] += q
-        pc, dl = com.get(p["sku"], {}).get(p["scheme"], (0, 0))
+        tariff = com.get(p["sku"], {}).get(p["scheme"])
+        history = cost.history.get(p["sku"], ())
+        missing_cost = not history or history[0][0] > p["order_day"]
+        pc, dl = tariff or (0, 0)
+        if q:
+            reasons = missing[p["order_day"]]
+            missing_fee = tariff is None or (p["sku"], p["scheme"]) in incomplete_tariffs
+            if missing_fee:
+                reasons.add("комиссия или логистика Ozon")
+            if p["price"] is None:
+                reasons.add("цена заказа")
+            if missing_cost:
+                reasons.add("себестоимость на дату заказа")
+            if not (missing_cost or missing_fee or p["price"] is None):
+                v["_known_qty"] += q
+                v["_known_sum"] += s
+                v["_known_fees"] += s * pc / 100 + q * dl
+                v["_known_cost"] += q * cost.at(p["sku"], p["order_day"])
         v["_com"] += s * pc / 100
         v["_log"] += q * dl
         v["_cost"] += q * cost.at(p["sku"], p["order_day"])
@@ -310,6 +363,15 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
             v["f_tax"] = max(v["f_total"] - v["b_cost"], 0) * rate
         v["o_profit"] = v["ob_sum"] + v["o_com"] + v["o_log"] + v["ads"] - v["o_cost"] - v["o_tax"]
         v["o_profit_p"] = v["o_profit"] / v["ob_sum"] if v["ob_sum"] else 0
+        missing_postings = not post or (v["a_units"] and not v["o_qty"])
+        unavailable = []
+        if missing_postings:
+            unavailable.append("данные об отправлениях Ozon")
+        if v["o_qty"] and not tot:
+            unavailable.append("история выкупов")
+        if unavailable or (v["o_qty"] and share and missing[d]):
+            v["o_profit"] = v["o_profit_p"] = None
+            gaps[str(d)] = order_gap(v, missing[d], unavailable, share, regime, rate)
         v["b_avg"] = v["b_sum"] / v["b_qty"] if v["b_qty"] else 0
         v["f_profit"] = v["f_total"] - v["b_cost"] - v["f_tax"]
         v["f_profit_p"] = v["f_profit"] / v["b_sum"] if v["b_sum"] else 0
@@ -328,4 +390,4 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
                 value = order_prices.period(order_days, d, d).get(key) if key in order_prices.KEYS else V[d][key]
                 row[f"d{i}"] = round(value, 4 if fmt == "pct" else 2) if value is not None else None
         rows.append(row)
-    return {"days": [str(d) for d in days], "rows": rows, "tax": regime, "note": order_prices.NOTE}
+    return {"days": [str(d) for d in days], "rows": rows, "tax": regime, "note": order_prices.NOTE, "order_profit_gaps": gaps}

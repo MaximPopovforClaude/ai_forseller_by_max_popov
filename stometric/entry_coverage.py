@@ -2,9 +2,14 @@
 from datetime import timedelta
 
 
-def daily_days(c, shops, start, end):
-    rows = c.execute("""SELECT account_id, d_from FROM entry_reports r
+                                                                                
+AFTER_END_OF_DAY = "(r.uploaded_at AT TIME ZONE 'Europe/Moscow')::date > r.d_to"
+
+
+def daily_days(c, shops, start, end, *, finalized_only=False):
+    rows = c.execute(f"""SELECT account_id, d_from FROM entry_reports r
                         WHERE account_id = ANY(%s) AND d_from=d_to AND d_from BETWEEN %s AND %s
+                        AND {AFTER_END_OF_DAY if finalized_only else "TRUE"}
                         AND EXISTS (SELECT 1 FROM entry_rows e WHERE e.report_id=r.id)""",
                      (list(shops), start, end))
     out = {}

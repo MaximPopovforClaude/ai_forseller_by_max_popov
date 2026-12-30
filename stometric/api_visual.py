@@ -336,6 +336,17 @@ class BriefIn(BaseModel):
     data: dict
 
 
+class BriefDocument(BaseModel):
+    url: str
+
+
+@router.post("/api/shops/{shop_id}/visual/{pid}/brief_document")
+def brief_document(shop_id: int, pid: int, body: BriefDocument, u=Depends(current_user), c=Depends(conn)):
+    _shop(c, u, shop_id, "editor")
+    _err(visual.project, c, shop_id, pid)
+    return {"text": _err(visual.google_brief, body.url)}
+
+
 @router.put("/api/shops/{shop_id}/visual/{pid}/brief")
 def vis_brief_save(shop_id: int, pid: int, body: BriefIn, u=Depends(current_user), c=Depends(conn)):
     """Правка ТЗ менеджером: черновик правится на месте, отправленное/согласованное — новой версией (старая остаётся в базе)."""

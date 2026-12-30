@@ -151,6 +151,8 @@ class Sql(unittest.TestCase):
           CREATE TABLE service_news(title text,body text,tabs text[]);
           CREATE TABLE staff_articles(account_id int,nm_id bigint,staff_id int);
           CREATE TABLE nomenclature(account_id int,nm_id bigint,subject text);
+          CREATE TABLE wb_showcase_hours(account_id int,nm_id bigint,hour_msk timestamp,checked_at timestamptz,price numeric,seller_price numeric);
+          CREATE TABLE wb_showcase_hist(account_id int,nm_id bigint,at timestamptz,price numeric,seller_price numeric);
           CREATE TABLE orders(account_id int,nm_id bigint,order_dt timestamp,price_with_disc numeric,finished_price numeric,data jsonb);
           INSERT INTO workspaces VALUES(1),(2);
           INSERT INTO accounts VALUES(1,1,'wb'),(2,2,'wb');
@@ -177,6 +179,23 @@ class Sql(unittest.TestCase):
         filtered=spp_table.table(self.c,1,{**self.f,'nm_ids':staff.nms(self.c,1,'1')})
         self.assertEqual(len(filtered['rows']),1);self.assertAlmostEqual(filtered['rows'][0]['p1'],.2)
         self.assertEqual(spp_table.table(self.c,1,{**self.f,'nm_ids':[0]})['rows'],[])
+    def test_showcase_fills_only_same_sku_day_or_hour(self):
+        self.c.raw("""INSERT INTO wb_showcase_hist VALUES
+            (1,11,'2026-11-17 01:15+03',10,100),(1,12,'2026-11-16 21:50Z',100,200),
+            (1,14,'2026-11-16 21:00Z',80,160),(2,12,'2026-11-17 00:55+03',10,1000);
+            INSERT INTO wb_showcase_hours VALUES
+            (1,12,'2026-11-17 00:00','2026-11-17 00:59+03',150,200);""")
+        daily = next(r for r in spp_table.table(self.c,1,self.f)['rows'] if r['subject']=='Candles')
+        self.assertAlmostEqual(daily['p0'],1-250/300)
+        self.assertEqual((daily['samples'],daily['orders']),(1,3))
+        hourly = next(r for r in spp_table.table(self.c,1,self.f,hourly=True)['rows']
+                      if r['subject']=='Candles' and r['day']=='2026-11-17')
+        self.assertAlmostEqual(hourly['p0'],daily['p0'])
+        self.assertAlmostEqual(hourly['p1'],.9)
+        self.assertIsNone(hourly['p2'])
+        lonely = spp_table.table(self.c,1,{**self.f,'nm_ids':[14]})['rows'][0]
+        self.assertEqual((lonely['orders'],lonely['samples'],lonely['p0'],lonely['p1']),(0,1,.5,None))
+
     def test_spp_missing_price_not_partial_number(self):
         self.c.raw("INSERT INTO orders VALUES(1,11,'2026-11-16 23:45',100,NULL,'{}');")
         row=next(x for x in spp_table.table(self.c,1,self.f)['rows'] if x['subject']=='Candles')
@@ -190,20 +209,65 @@ class Sql(unittest.TestCase):
         self.assertEqual(len(self.c.execute('SELECT * FROM query_months').fetchall()),2)
     def test_heatmap_read_workspace_isolation_and_missing_month(self):
         self.c.raw(Path('stometric/migrations/157_platform_batch.sql').read_text())
+        self.c.raw(Path('stometric/migrations/045_jam.sql').read_text())
         self.c.raw('''INSERT INTO query_heatmap(account_id,nm_id,data,status) VALUES(1,11,'{"queries":["q","empty"],"completed":1}','ready');
           INSERT INTO query_months(workspace_id,query,month,frequency) VALUES(1,'q','2026-10-01',12),(2,'q','2026-09-01',999);''')
         with patch.object(query_heatmap,'authorize',return_value=1):r=query_heatmap.read(self.c,{'id':1},1,11)
         self.assertEqual(r['months'],['2026-10-01']);self.assertEqual(r['rows'][0]['values'],{'2026-10-01':12})
         self.assertEqual(r['rows'][1]['values'],{})
 
+    def test_jam_only_fills_the_same_month_query_and_shop(self):
+        from stometric import keyword_evidence
+        self.c.raw(Path('stometric/migrations/157_platform_batch.sql').read_text())
+        self.c.raw(Path('stometric/migrations/045_jam.sql').read_text())
+        self.c.raw("""INSERT INTO jam_cache(account_id,nm_id,date_from,date_to,state,items) VALUES
+          (1,11,'2026-10-01','2026-10-31','done','[{"text":"q","frequency":100,"weekFrequency":5},{"text":"zero","frequency":0}]'),
+          (1,11,'2026-09-01','2026-09-29','done','[{"text":"q","frequency":777}]'),
+          (2,11,'2026-10-01','2026-10-31','done','[{"text":"q","frequency":999}]');
+          INSERT INTO query_months(workspace_id,query,month,frequency) VALUES(1,'q','2026-10-01',50);""")
+        with patch.object(query_heatmap,'authorize',return_value=1), patch.object(query_heatmap,'today_msk',return_value=date(2026,11,25)):
+            r=query_heatmap.read(self.c,{'id':1},1,11)
+        self.assertEqual(r['months'],['2026-10-01'])
+        self.assertEqual({r['query']:r['values']['2026-10-01'] for r in r['rows']},{'q':50,'zero':0})
+        self.assertEqual(next(r for r in r['rows'] if r['query']=='zero')['sources']['2026-10-01'],'Джем WB')
+        class SelectCTE(Standalone):
+            def execute(self, query, args=()):
+                return super().execute('SELECT * FROM ('+query+') actual',args)
+        events=[{"nm_id":11,"new_value":{"query":name,"metrics":{"frequency":None,"month":"2026-10-01"}}} for name in ("q","zero","other")]
+        result=keyword_evidence.later_frequencies(SelectCTE(self.cluster,self.c.schema),1,events)
+        self.assertEqual([(result[11,name,'2026-10-01']['frequency'],result[11,name,'2026-10-01']['source']) for name in ('q','zero')],[(50,'Wildbox'),(0,'Джем WB')])
+        self.assertIsNone(events[0]['new_value']['metrics']['frequency'])
+
+    def test_warehouse_complete_partial_missing_and_shop_isolation(self):
+        from stometric import warehouse
+        self.c.raw("""ALTER TABLE nomenclature ADD COLUMN title text, ADD COLUMN vendor_code text;
+          CREATE TABLE stocks_wb_snap(account_id int,snap_at timestamptz,nm_id bigint,quantity numeric,in_way_to_client numeric,in_way_from_client numeric);
+          CREATE TABLE stocks_seller_snap(account_id int,snap_at timestamptz,nm_id bigint,quantity numeric);
+          CREATE TABLE raw_rows(account_id int,source text,row_date date,data jsonb);
+          CREATE TABLE agg_nm_day(account_id int,nm_id bigint,day date,data jsonb);
+          INSERT INTO stocks_wb_snap VALUES(1,'2026-11-24',11,10,8,4),(1,'2026-11-24',11,2,2,2),(2,'2026-11-24',11,99,99,99);
+          INSERT INTO raw_rows VALUES(1,'stocks_report:28','2026-11-24','{"nmID":11,"metrics":{"avgOrders":4}}');
+          INSERT INTO agg_nm_day VALUES(1,11,'2026-11-24','{"orders":9}'),(1,11,'2026-11-25','{"orders":15}');
+          """)
+        class SelectCTE(Standalone):
+            def execute(self, query, args=()):
+                return super().execute('SELECT * FROM ('+query+') actual',args)
+        with patch.object(warehouse,'stock_run',side_effect=[('2026-11-24',True),(None,False)]), patch.object(warehouse,'today_msk',return_value=date(2026,11,25)), patch.object(warehouse.buyout,'needed',return_value=False), patch.object(warehouse,'_buyout_last4',return_value={11:.8}):
+            r=warehouse.report(SelectCTE(self.cluster,self.c.schema),1)['rows']
+        product=next(x for x in r if x['nm_id']==11)
+        self.assertEqual([product[k] for k in ('stock','outbound','inbound','orders','avg','buyout','seller','own')],[12,10,6,9,4,.8,None,None])
+        self.assertEqual(next(x for x in r if x['nm_id']==12)['stock'],0)
+        self.assertNotIn(99,[x['nm_id'] for x in r])
+
     def test_heatmap_worker_keeps_successful_months_on_later_source_error(self):
         self.c.raw(Path('stometric/migrations/157_platform_batch.sql').read_text())
-        self.c.raw("INSERT INTO query_heatmap(account_id,nm_id,status,run_key) VALUES(1,11,'queued','run');")
+        self.c.raw(Path('stometric/migrations/045_jam.sql').read_text())
+        self.c.raw("INSERT INTO query_heatmap(account_id,nm_id,status,run_key) VALUES(1,11,'queued','run'); UPDATE query_heatmap SET data='{\"queries\":[\"old\"]}';")
         source=[{'rows':[{'keyword':{'name':'one'}},{'keyword':{'name':'two'}}]},
                 {'data':{'dynamic':[{'date':'2026-10-01','frequency':123}]}}, TimeoutError('synthetic')]
         with patch.object(query_heatmap.db,'connect',return_value=nullcontext(self.c)), \
              patch.object(query_heatmap,'active_user',return_value={'id':1}),patch.object(query_heatmap,'authorize',return_value=1), \
-             patch.object(query_heatmap.auth,'shop_role',return_value='editor'),patch.object(query_heatmap.market,'ws_token',return_value='synthetic'), \
+             patch.object(query_heatmap.auth,'shop_role',return_value='editor'),patch.object(query_heatmap.market,'report_token',return_value='synthetic'), \
              patch.object(query_heatmap.market,'_call',side_effect=source) as call,patch.object(query_heatmap,'_SLOTS'):
             query_heatmap._refresh({'id':1},1,11,'run')
         row=self.c.execute('SELECT status,data FROM query_heatmap').fetchone()
@@ -213,6 +277,7 @@ class Sql(unittest.TestCase):
 
     def test_superseded_queued_heatmap_does_not_call_provider(self):
         self.c.raw(Path('stometric/migrations/157_platform_batch.sql').read_text())
+        self.c.raw(Path('stometric/migrations/045_jam.sql').read_text())
         self.c.raw("INSERT INTO query_heatmap(account_id,nm_id,status,run_key) VALUES(1,11,'queued','new');")
         with patch.object(query_heatmap.db,'connect',return_value=nullcontext(self.c)),patch.object(query_heatmap,'active_user') as actor, \
              patch.object(query_heatmap.market,'_call') as call,patch.object(query_heatmap,'_SLOTS'):
@@ -222,6 +287,7 @@ class Sql(unittest.TestCase):
 
     def test_kb_failed_capture_keeps_old_gallery(self):
         self.c.raw(Path('stometric/migrations/157_platform_batch.sql').read_text())
+        self.c.raw(Path('stometric/migrations/045_jam.sql').read_text())
         self.c.raw("""INSERT INTO kb_items VALUES(1); INSERT INTO kb_card_slides(item_id,nm_id,status,hashes,run_key) VALUES(1,11,'queued','[\"saved\"]','run');""")
         with patch.object(kb_slides.db,'connect',return_value=nullcontext(self.c)),patch.object(kb_slides,'active_user',return_value={'id':1}), \
              patch.object(kb_slides,'item',return_value=({},11)),patch.object(kb_slides.photos,'_basket_url',return_value='https://example.test/1.webp'), \

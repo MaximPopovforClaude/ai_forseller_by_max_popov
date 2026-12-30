@@ -84,22 +84,27 @@ def ai_draft(c, shop: int, qid: str, uid: int | None) -> dict:
     if not q:
         raise actions.ActionDenied("Вопрос не найден")
     prompt = context(c, shop, q) + f"\n\nВОПРОС ПОКУПАТЕЛЯ:\n{q['text'] or ''}"
-    rec = []
-    st = actions.block(c, shop, "questions")["settings"]
-    if q["nm_id"] and "cross" in rules(c, shop, 0)["tones"] + rules(c, shop, q["nm_id"])["tones"] \
-            and reco.due(c, shop, "question_answers", int(st.get("reco_every") or 3)):
-        rec = reco.pick(c, shop, q["nm_id"], acc["key"])
-        if rec:
-            prompt += reco.prompt_block(rec, False)
-    prompt += "\n\nНапиши ответ магазина на этот вопрос."
-    text = aireport.complete(acc["key"], SYSTEM, prompt, max_tokens=700).strip().strip("«»\"")
-    if len(text) < 2:
-        raise actions.ActionDenied("Нейросеть вернула пустой ответ — попробуйте ещё раз")
-    c.execute("UPDATE question_answers SET status='discarded' WHERE account_id=%s AND question_id=%s AND status='draft'", (shop, qid))
-    r = c.execute("""INSERT INTO question_answers(account_id,question_id,nm_id,text,source,status,created_by,reco_nm)
-                     VALUES (%s,%s,%s,%s,'ai','draft',%s,%s) RETURNING id""",
-                  (shop, qid, q["nm_id"], text[:5000], uid, reco.used(text, rec) if rec else None)).fetchone()
-    c.commit()
+    from .platform_agents import for_route
+    with for_route(acc["key"], c, shop, "questions", "questions", actor_id=uid,
+                   target=qid, specialist_roles=("cards",)) as agent:
+        rec = []
+        st = actions.block(c, shop, "questions")["settings"]
+        if q["nm_id"] and "cross" in rules(c, shop, 0)["tones"] + rules(c, shop, q["nm_id"])["tones"] \
+                and reco.due(c, shop, "question_answers", int(st.get("reco_every") or 3)):
+            rec = reco.pick(c, shop, q["nm_id"], acc["key"])
+            if rec:
+                prompt += reco.prompt_block(rec, False)
+        prompt += "\n\nНапиши ответ магазина на этот вопрос."
+        text = aireport.complete(acc["key"], SYSTEM, prompt, max_tokens=700).strip().strip("«»\"")
+        if len(text) < 2:
+            raise actions.ActionDenied("Нейросеть вернула пустой ответ — попробуйте ещё раз")
+        c.execute("UPDATE question_answers SET status='discarded' WHERE account_id=%s AND question_id=%s AND status='draft'", (shop, qid))
+        r = c.execute("""INSERT INTO question_answers(account_id,question_id,nm_id,text,source,status,created_by,reco_nm)
+                         VALUES (%s,%s,%s,%s,'ai','draft',%s,%s) RETURNING id""",
+                      (shop, qid, q["nm_id"], text[:5000], uid, reco.used(text, rec) if rec else None)).fetchone()
+        c.commit()
+        if agent:
+            agent.result({"draft_id": r["id"]})
     return {"id": r["id"], "text": text}
 
 

@@ -13,6 +13,7 @@ const mod={exports:{}},js=ts.transpileModule(source,{compilerOptions:{jsx:ts.Jsx
 new Function('require','module','exports',js)(name=>{
   if(name==='react')return React;
   if(name==='react/jsx-runtime')return require(path.join(deps,'react/jsx-runtime'));
+  if(name==='./PlatformAgents')return {HomeAgentControls:()=>null};
   if(name==='./api')return {http};throw Error(name);
 },mod,mod.exports);
 const {HomeTasks}=mod.exports,box=document.body.appendChild(document.createElement('main')),root=createRoot(box);
@@ -45,6 +46,14 @@ const poll=async data=>{timers.values().next().value();await respond(data);};
   timers.values().next().value();gets.at(-1).reject(new Error('Нет связи'));await tick();
   assert.ok(box.textContent.includes('Не удалось обновить'));assert.ok(box.textContent.includes('Task 11'));
   await poll(result());assert.ok(!box.textContent.includes('Не удалось обновить'));
+  const history = {...task(82),day:'2026-11-02'};
+  await poll({...result(),runs:{},tasks:[history],blocked_day:'2026-11-02'});
+  assert.ok(box.textContent.includes('запуск за 02.11'));
+  assert.ok(!box.textContent.includes('Расписание'));
+  await click('Вчера (0)');assert.ok(box.textContent.includes('За вчера разбор не запускался'));
+  await click('Неделя (1)');assert.ok(box.textContent.includes('Task 82'));
+  await click('На сегодня (0)');await poll(result());
+  assert.ok(box.textContent.includes('Task 11'));assert.ok(!box.textContent.includes('приостановлен'));
   flushSync(()=>root.unmount());assert.equal(timers.size,0);
   // An initial load failure must be visible and retryable instead of a blank block.
   const other=document.body.appendChild(document.createElement('main')),root2=createRoot(other);

@@ -2,8 +2,10 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const {document}=require('./test_dom.cjs'),base=path.resolve(process.argv[2]||'.'),deps=path.join(base,'web/frontend/node_modules');
 const React=require(path.join(deps,'react')),{createRoot}=require(path.join(deps,'react-dom/client')),{flushSync}=require(path.join(deps,'react-dom'));
 const ts=require(path.join(deps,'typescript'));global.crypto=require('node:crypto').webcrypto;
+const identityPath=path.join(base,'web/frontend/src/screenIdentities.ts'),identity={exports:{}};
+new Function('module','exports',ts.transpileModule(fs.readFileSync(identityPath,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(identity,identity.exports);
 const mod={exports:{}};new Function('require','module','exports',ts.transpileModule(fs.readFileSync(path.join(base,'web/frontend/src/Balance.tsx'),'utf8'),
-{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(n=>require(path.join(deps,n)),mod,mod.exports);
+{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(n=>n==='./screenIdentities'?identity.exports:require(path.join(deps,n)),mod,mod.exports);
 const meta={today:'2026-11-17',can_edit:true,common_access:true,categories:{cash:'Деньги',loan:'Основной долг кредита'},
  shops:[{id:10,title:'WB Store',marketplace:'wb'},{id:11,title:'OZ Store',marketplace:'ozon'}],companies:[{id:1,title:'Company A',shops:[10,11]}]};
 const batch={id:4,kind:'assets',label:'Активы и обязательства',day:'2026-11-16',payload:{rows:[{code:'A',name:'Cash',category:'cash',amount:'100'}]}};

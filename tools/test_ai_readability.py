@@ -91,14 +91,14 @@ class Responses(unittest.TestCase):
         row.update(id=1, day=date(2026,11,15), title='Кампания 40885592', why=EXAMPLE, steps='Ставку пока не менять.',
                    nm_ids=[], vc='SKU9.123456', check_spec={'target':3029.1163271}, effect_week=12500.5555)
         saved = copy.deepcopy(row)
-        run = {'day':date(2026,11,15), 'summary': 'Расход 1001.12345 ₽'}
+        run = {'day':date(2026,11,15), 'status':'ok', 'summary': 'Расход 1001.12345 ₽'}
         def execute(sql, args=()):
             if 'FROM ai_tasks t' in sql:return Cursor([row])
             if 'FROM ai_task_feedback' in sql:return Cursor([{'task_id':1,'user_id':2,'rating':1,'comment':'ставка 8.123456 ₽'}])
             if 'FROM ai_task_runs' in sql:return Cursor([run])
             raise AssertionError(sql)
         c.execute.side_effect = execute
-        with patch.object(api_ai_tasks,'_role',return_value='editor'), patch.object(ai_tasks,'is_enabled',return_value=True), \
+        with patch.object(api_ai_tasks, 'today_msk', return_value=run['day']), patch.object(api_ai_tasks,'_role',return_value='editor'), patch.object(ai_tasks,'is_enabled',return_value=True), \
              patch.object(ai_tasks,'marketplace',return_value='wb'), patch('stometric.entry_coverage.report_present',return_value=True):
             result = api_ai_tasks.tasks_get(3, {'id':2}, c)
         task = result['tasks'][0]

@@ -19,6 +19,7 @@ const http = {
   get: async () => {reads++;return {...state};},
   post: async (url, body) => {
     calls.push([url, body]);
+    if (url.endsWith('/brief_document')) return {text:'Документ с заданием'};
     if (url.endsWith('/estimate')) return quoteReply();
     if (url.endsWith('/prepare')) {
       Object.assign(state,{state:'preparing',stage:'Анализ обложки и ТЗ',target:body.target,revision:state.revision+1});
@@ -26,12 +27,17 @@ const http = {
     }
     state.brief='Черновик обложки'; state.revision++; state.state='done'; state.stage='Готово'; return {ok:true};
   },
-  put: async (url, body) => { calls.push([url, body]); state.brief=body.brief; state.revision++; }
+  put: async (url, body) => { calls.push([url, body]); state.brief=body.brief??body.text; if(body.kind==="full") state.script_notes=body.text; state.revision++; }
 };
-const compiled = ts.transpileModule(fs.readFileSync(path.join(frontend,'src/ProductVideo.tsx'),'utf8'),
-   {compilerOptions:{jsx:ts.JsxEmit.ReactJSX, module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}});
-const mod = {exports:{}};
-new Function('require','module','exports',compiled.outputText)(name=>name==='./api'?{http}:dep(name),mod,mod.exports);
+function load(file) {
+  const compiled=ts.transpileModule(fs.readFileSync(path.join(frontend,'src',file+'.tsx'),'utf8'),
+    {compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}});
+  const mod={exports:{}};
+  new Function('require','module','exports',compiled.outputText)(name=>name==='./api'?{http}:
+    name==='./BriefImport'?load('BriefImport'):dep(name),mod,mod.exports);
+  return mod.exports;
+}
+const mod={exports:load('ProductVideo')};
 const box=document.body.appendChild(document.createElement('div')), root=createRoot(box);
 const nodes = n => n.childNodes.flatMap(child=>[child,...nodes(child)]);
 const props = n => n[Object.keys(n).find(key=>key.startsWith('__reactProps'))] || {};
@@ -120,6 +126,29 @@ async function click(label) { const n=btn(label); assert.ok(n,label); await act(
   const beforeDirect=calls.length;
   await click('Создать без согласования цены');
   assert.deepEqual(calls.slice(beforeDirect),[['/fresh/direct',{revision:9,model:'kling3_0',cover_seconds:5,target:4,total_seconds:27,source:null}]]);
+  for (const kind of ["cover","full"]) for (const method of ["file","link"]) {
+    Object.assign(state,{revision:0,state:"idle",target:1,connected:true,source_file:null,brief:null,script_notes:null,clips:[],scenes:[]});
+    const start=calls.length;
+    await act(()=>fresh(kind+method));
+    const picker=nodes(box).find(n=>props(n)["aria-label"]==="Файл ТЗ "+(kind==="cover"?"Видеообложка":"Полное видео"));
+    assert.ok(picker);
+    if(method==="file"){
+      await act(()=>props(picker).onChange({target:{files:[{size:10,text:async()=>"Задание из файла"}]}}));
+    }else{
+      const group=picker.parentNode.parentNode;
+      const input=nodes(group).find(n=>props(n).type==="url");
+      await act(()=>props(input).onChange({target:{value:"https://docs.google.com/document/d/example123/edit"}}));
+      const fetchButton=nodes(group).find(n=>n.tagName==="BUTTON");
+      await act(()=>props(fetchButton).onClick());
+    }
+    const imported=calls.slice(start).find(([url])=>url.endsWith("/brief_file"));
+    assert.equal(imported[1].kind,kind);
+    assert.equal(imported[1].text,method==="file"?"Задание из файла":"Документ с заданием");
+    await click("Создать без согласования цены");
+    assert.equal(calls.at(-1)[0],"/fresh/direct");
+    assert.equal(calls.at(-1)[1].target,kind==="cover"?2:4);
+    assert.ok(!calls.slice(start).some(([url])=>url.endsWith("/prepare")));
+  }
   flushSync(()=>root.unmount());
   console.log('Product video: four targets, editing, quote and limit, saved cover to script and library');
 })().catch(e=>{console.error(e);process.exitCode=1});

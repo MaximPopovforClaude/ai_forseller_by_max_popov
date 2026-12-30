@@ -20,6 +20,16 @@ FIRST_LOAD = ["nomenclature", "tariffs", "prices", "stocks_wb", "stocks_seller",
               "funnel", "realization_daily", "ad_upd", "ad_stats", "realization", "paid_storage", "acceptance", "funnel_days"]
 
 
+def _seller_collectors(marketplace):
+    if marketplace == "detmir":
+        from . import collectors_detmir
+        return collectors_detmir
+    if marketplace == "ym":
+        from . import collectors_ym
+        return collectors_ym
+    return None
+
+
 def main(argv):
     if not argv:
         print(__doc__)
@@ -38,10 +48,9 @@ def main(argv):
         name, *which = args
         with db.connect() as c:
             acc = db.account(c, name)
-            if acc["marketplace"] == "ym":
-                from . import collectors_ym as yc
-                for n in (yc.FIRST_LOAD if which in ([], ["all"]) else which):
-                    print(json.dumps(yc.run_one(c, acc, n), ensure_ascii=False, default=str), flush=True)
+            if seller := _seller_collectors(acc["marketplace"]):
+                for n in (seller.FIRST_LOAD if which in ([], ["all"]) else which):
+                    print(json.dumps(seller.run_one(c, acc, n), ensure_ascii=False, default=str), flush=True)
                 return
             if acc["marketplace"] == "ozon":
                 from . import collectors_ozon as oc
@@ -93,10 +102,9 @@ def main(argv):
                                                                                                      
         with db.connect() as c:
             acc = db.account(c, args[0])
-            if acc["marketplace"] == "ym":
-                from . import collectors_ym as yc
-                for n in yc.FIRST_LOAD:
-                    print(json.dumps(yc.run_one(c, acc, n), ensure_ascii=False, default=str), flush=True)
+            if seller := _seller_collectors(acc["marketplace"]):
+                for n in seller.FIRST_LOAD:
+                    print(json.dumps(seller.run_one(c, acc, n), ensure_ascii=False, default=str), flush=True)
                 return
             if acc["marketplace"] == "ozon":
                 from . import collectors_ozon as oc
@@ -191,10 +199,9 @@ def _collect_shop(name: str) -> None:
         if not c.execute("SELECT pg_try_advisory_lock(%s) ok", (424242000 + acc["id"],)).fetchone()["ok"]:
             print(name, "уже идёт сбор этого магазина — выходим", flush=True)
             return
-        if acc["marketplace"] == "ym":
-            from . import collectors_ym as yc
-            for n in yc.due(c, acc["id"]):
-                res = yc.run_one(c, acc, n)
+        if seller := _seller_collectors(acc["marketplace"]):
+            for n in seller.due(c, acc["id"]):
+                res = seller.run_one(c, acc, n)
                 res.pop("trace", None)
                 print(acc["name"], json.dumps(res, ensure_ascii=False, default=str), flush=True)
             return

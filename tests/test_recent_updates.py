@@ -85,10 +85,13 @@ class ExistingInstallation(unittest.TestCase):
                 self.assertIn('162_wb_repricer.sql', applied)
                 self.assertIn('178_plan_versions.sql', applied)
                 self.assertIn('179_visual_inputs.sql', applied)
+                for migration in ('204_detmir.sql', '232_entry_report_replacement.sql',
+                                  '244_wb_monthly_reports.sql','245_wb_vat_comparison.sql'):
+                    self.assertIn(migration, applied)
                 self.assertNotIn('900_selfhost_personal_ai.sql', applied)
                 self.assertEqual(db.migrate(), [])
             self.assertEqual({t:c.execute('SELECT * FROM '+t).fetchall() for t in tables}, before)
-            for table in ('password_reset_tokens','service_news','audit_log'):
+            for table in ('password_reset_tokens','service_news','audit_log','dm_tariff_versions','dm_file_imports'):
                 self.assertEqual(c.execute('SELECT count(*) n FROM '+table).fetchone()['n'], 0)
 
 

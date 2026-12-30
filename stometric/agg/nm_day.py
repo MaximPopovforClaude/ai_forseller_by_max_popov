@@ -1,5 +1,6 @@
 """Self-hosted application component."""
 
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import date, timedelta
 
@@ -69,6 +70,38 @@ def _div(a, b):
     return 0 if a is not None and b is not None else None
 
 
+def _order_tariffs(c, shop, pairs):
+    """Read the latest snapshot once per requested day, then only its requested subjects."""
+    if not pairs:
+        return {}
+    days = sorted({day for _, day in pairs})
+    latest = {r["day"]: r["td"] for r in c.execute("""
+        SELECT d AS day, (SELECT max(row_date) FROM raw_rows WHERE account_id=%s
+               AND source='tariffs_commission' AND row_date<=d) td FROM unnest(%s::date[]) AS d""", (shop, days))}
+    keys = {pair: f"{pair[0]}|{latest[pair[1]]}" for pair in pairs if latest.get(pair[1])}
+    snaps = {r["row_key"]: r["rate"] for r in c.execute("""
+        SELECT row_key,(data->>'paidStorageKgvp')::numeric AS rate FROM raw_rows WHERE account_id=%s
+          AND source='tariffs_commission' AND row_key=ANY(%s::text[])""", (shop, list(set(keys.values()))))}
+    rates = {pair: snaps[key] for pair, key in keys.items() if snaps.get(key) is not None}
+    missing = pairs - rates.keys()
+    if missing:
+                                                                                        
+        history = defaultdict(list)
+        for r in c.execute("""SELECT DISTINCT ON ((data->>'subjectID')::int,row_date)
+                (data->>'subjectID')::int sid,row_date td,(data->>'paidStorageKgvp')::numeric rate
+                FROM raw_rows WHERE account_id=%s AND source='tariffs_commission'
+                  AND (data->>'subjectID')::int=ANY(%s::int[]) ORDER BY 1,2""",
+                (shop, sorted({sid for sid, _ in missing}))):
+            history[r["sid"]].append((r["td"], r["rate"]))
+        for sid, day in missing:
+            records = history.get(sid, [])
+            if records:
+                pos = bisect_right(records, day, key=lambda record: record[0])
+                rate = records[pos-1][1] if pos else None
+                rates[(sid,day)] = records[0][1] if rate is None else rate
+    return rates
+
+
 def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
     """Строки артикул×день за период (только дни, где есть хоть что-то)."""
     P = {"a": acc_id, "df": date_from, "dt": date_to}
@@ -80,8 +113,12 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
                                                                                                                    
                                                                                                                          
     vat_rate = {}
-    tx = c.execute("SELECT vat_rate FROM tax_settings WHERE account_id=%(a)s ORDER BY valid_from DESC LIMIT 1", P).fetchone()
-    for r in ([] if not tx or not float(tx["vat_rate"] or 0) else c.execute("""SELECT nm_id, x->'value'->>0 v FROM nomenclature,
+    from .. import vat
+    history = vat.timeline(c, acc_id, date_to)
+    dated = any(t.get("vat_mode") for t in history)
+    by_day = {}
+    use_cards = any(not t.get("vat_mode") and t.get("vat_rate") for t in history)
+    for r in ([] if not use_cards else c.execute("""SELECT nm_id, x->'value'->>0 v FROM nomenclature,
                           jsonb_array_elements(CASE WHEN jsonb_typeof(data->'characteristics')='array' THEN data->'characteristics' ELSE '[]'::jsonb END) x WHERE account_id=%(a)s AND x->>'id'='15001405'""", P)):
         try:
             vat_rate[r["nm_id"]] = float(str(r["v"]).replace("%", "").replace(",", ".") or 0)
@@ -89,59 +126,40 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
             pass
 
                                                                                                 
+    order_subjects = {}
     for r in c.execute("""
-        SELECT nm_id, order_dt::date d, count(*) n, sum(price_with_disc) s, sum(finished_price) ss,
+        SELECT o.nm_id, o.order_dt::date d, n.subject_id, count(*) n, sum(price_with_disc) s, sum(finished_price) ss,
                count(*) FILTER (WHERE NOT is_cancel) okn, sum(price_with_disc) FILTER (WHERE NOT is_cancel) oks,
                sum(finished_price) FILTER (WHERE NOT is_cancel) okss,
                count(*) FILTER (WHERE is_cancel) cxn, sum(price_with_disc) FILTER (WHERE is_cancel) cxs,
                sum(finished_price) FILTER (WHERE is_cancel) cxss
-        FROM orders WHERE account_id=%(a)s AND order_dt::date BETWEEN %(df)s AND %(dt)s GROUP BY 1,2""", P):
+        FROM orders o LEFT JOIN nomenclature n ON n.account_id=o.account_id AND n.nm_id=o.nm_id
+        WHERE o.account_id=%(a)s AND o.order_dt>=%(df)s::date AND o.order_dt<%(dt)s::date+1
+        GROUP BY o.nm_id,o.order_dt::date,n.subject_id""", P):
         put(r["nm_id"], r["d"], orders=r["n"], orders_sum=r["s"], orders_sum_spp=r["ss"], ok_orders=r["okn"], ok_orders_sum=r["oks"] or 0,
             ok_orders_sum_spp=r["okss"] or 0, cx_orders=r["cxn"], cx_orders_sum=r["cxs"] or 0, cx_orders_sum_spp=r["cxss"] or 0)
-                                                                                                                     
-                                                                                                                         
-                                                                                                                                    
-    tariffs: dict[int, list] = {}
-    for r in c.execute("""SELECT DISTINCT ON ((data->>'subjectID')::int, row_date) (data->>'subjectID')::int sid, row_date td,
-                                 (data->>'paidStorageKgvp')::numeric fbw
-                          FROM raw_rows WHERE account_id=%(a)s AND source='tariffs_commission' ORDER BY 1, 2""", P):
-        tariffs.setdefault(r["sid"], []).append((r["td"], r["fbw"]))
-
-    def rate(sid, d):
-        snaps = tariffs.get(sid)
-        if not snaps:
-            return None
-        best = None
-        for td, fbw in snaps:                                                                                         
-            if td <= d:
-                best = fbw
-            else:
-                break
-        return best if best is not None else snaps[0][1]
-    com: dict[tuple, float] = {}
-    for r in c.execute("""SELECT o.nm_id, o.order_dt::date d, n.subject_id sid, sum(o.price_with_disc) s
-                          FROM orders o JOIN nomenclature n ON n.account_id=o.account_id AND n.nm_id=o.nm_id
-                          WHERE o.account_id=%(a)s AND o.order_dt::date BETWEEN %(df)s AND %(dt)s GROUP BY 1,2,3""", P):
-        k = rate(r["sid"], r["d"])
-        if k is None or r["s"] is None:
-            continue
-        com[(r["nm_id"], r["d"])] = com.get((r["nm_id"], r["d"]), 0.0) + float(r["s"]) * float(k) / 100
-    for (nm, d), v in com.items():
-        put(nm, d, commission_offer_orders=round(v, 2))
+        if r["subject_id"] is not None and r["s"] is not None:
+            order_subjects[r["nm_id"], r["d"]] = r["subject_id"]
+                                                                                         
+    rates = _order_tariffs(c, acc_id, {(sid, day) for (_, day), sid in order_subjects.items()})
+    for (nm, day), sid in order_subjects.items():
+        rate = rates.get((sid, day))
+        if rate is not None:
+            put(nm, day, commission_offer_orders=round(float(rows[nm, day]["orders_sum"]) * float(rate) / 100, 2))
                           
     for r in c.execute("""
         SELECT nm_id, cancel_dt::date d, count(*) n, sum(price_with_disc) s, sum(finished_price) ss
-        FROM orders WHERE account_id=%(a)s AND is_cancel AND cancel_dt::date BETWEEN %(df)s AND %(dt)s GROUP BY 1,2""", P):
+        FROM orders WHERE account_id=%(a)s AND is_cancel AND cancel_dt>=%(df)s::date AND cancel_dt<%(dt)s::date+1 GROUP BY 1,2""", P):
         put(r["nm_id"], r["d"], cxd_orders=r["n"], cxd_sum=r["s"], cxd_sum_spp=r["ss"])
                                                  
     for r in c.execute("""
         SELECT nm_id, sale_dt::date d,
                count(*) FILTER (WHERE sale_id LIKE 'S%%') n, sum(finished_price) FILTER (WHERE sale_id LIKE 'S%%') s,
                sum(price_with_disc) FILTER (WHERE sale_id LIKE 'S%%') sb, sum(for_pay) FILTER (WHERE sale_id LIKE 'S%%') fp,
-               count(*) FILTER (WHERE sale_id LIKE 'R%%') rn, sum(for_pay) FILTER (WHERE sale_id LIKE 'R%%') rfp
-        FROM sales WHERE account_id=%(a)s AND sale_dt::date BETWEEN %(df)s AND %(dt)s GROUP BY 1,2""", P):
+               count(*) FILTER (WHERE sale_id LIKE 'R%%') rn, sum(finished_price) FILTER (WHERE sale_id LIKE 'R%%') rpaid, sum(for_pay) FILTER (WHERE sale_id LIKE 'R%%') rfp
+        FROM sales WHERE account_id=%(a)s AND sale_dt>=%(df)s::date AND sale_dt<%(dt)s::date+1 GROUP BY 1,2""", P):
         put(r["nm_id"], r["d"], buyouts=r["n"], buyouts_sum=r["s"] or 0, buyouts_sum_before_spp=r["sb"] or 0, for_pay=r["fp"] or 0,
-            returns=-(r["rn"] or 0), returns_for_pay=-abs(r["rfp"] or 0))                                      
+            returns=-(r["rn"] or 0), returns_for_pay=-abs(r["rfp"] or 0), returns_paid=abs(r.get("rpaid") or 0))                                      
                                                                                        
     for r in c.execute("""
         SELECT (nm->>'nmId')::bigint nm, row_date d, sum((nm->>'views')::numeric) v, sum((nm->>'clicks')::numeric) cl,
@@ -189,6 +207,7 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
                sum((data->>'retailPriceWithDisc')::numeric * (data->>'quantity')::numeric) FILTER (WHERE data->>'sellerOperName'='Продажа') bsb,
                sum((data->>'forPay')::numeric + (data->>'acquiringFee')::numeric) FILTER (WHERE data->>'sellerOperName'='Продажа') fp,
                sum((data->>'quantity')::numeric) FILTER (WHERE data->>'sellerOperName'='Возврат') rn,
+               sum((data->>'retailAmount')::numeric) FILTER (WHERE data->>'sellerOperName'='Возврат') rpaid,
                sum((data->>'forPay')::numeric + (data->>'acquiringFee')::numeric) FILTER (WHERE data->>'sellerOperName'='Возврат') rfp
         FROM (SELECT data FROM raw_rows WHERE account_id=%(a)s AND source='realization' AND row_date BETWEEN %(df)s AND %(dt)s
               UNION ALL
@@ -208,10 +227,10 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
         r = real_sale.get((nm, d))
         if r is None or not (r["bn"] or r["rn"]):
             if row.get("buyouts") or row.get("returns"):
-                row.update(buyouts=0, buyouts_sum=0, buyouts_sum_before_spp=0, for_pay=0, returns=0, returns_for_pay=0)
+                row.update(buyouts=0, buyouts_sum=0, buyouts_sum_before_spp=0, for_pay=0, returns=0, returns_for_pay=0, returns_paid=0)
             continue
         row.update(buyouts=int(r["bn"] or 0), buyouts_sum=r["bs"] or 0, buyouts_sum_before_spp=r["bsb"] or 0, for_pay=r["fp"] or 0,
-                   returns=-int(r["rn"] or 0), returns_for_pay=-abs(r["rfp"] or 0))
+                   returns=-int(r["rn"] or 0), returns_for_pay=-abs(r["rfp"] or 0), returns_paid=abs(r.get("rpaid") or 0))
                                                                                                     
                                                                                                                         
     wk = c.execute("""
@@ -329,6 +348,8 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
                 row["acquiring"] = round(float(row["buyouts_sum"] or 0) * acq_hist[nm][max(prev)], 2)
         if row["logistics"] is not None and row["buyouts"]:
             row["logistics_unit"] = round(row["logistics"] / row["buyouts"], 2)
+        if not o and al is not None:
+            row["funnel_logistics_unit"] = round(al, 2)
         if o and al is not None:
             row["logistics_avg_orders"] = round(al, 2)
             row["logistics_orders"] = round(round(al, 2) * o, 2)                                                          
@@ -348,15 +369,27 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
         if o or row.get("ads_upd") or row.get("storage"):
             row["margin_orders"] = round(z("orders_sum") - z("commission_offer_orders") - z("cost_orders") - z("logistics_orders"), 2)
             row["profit_orders"] = round(row["margin_orders"] - z("ads_upd") - z("storage") - z("acceptance_sum"), 2)
-                                                                                                                                           
-                                                                                                                                        
-        r_ = vat_rate.get(nm, 0.0)
-        k_ = r_ / (100 + r_)
-        row["vat_orders"] = round(z("orders_sum_spp") * k_, 2)
-        row["vat_deduct_orders"] = round(z("cost_orders") * k_, 2)
-        row["vat_deduct_buyouts"] = round(z("cost") * k_, 2)
-        row["vat_deduct_returns"] = round(z("returns_cost") * k_, 2)
-        row["vat_buyouts"] = row["vat_returns"] = 0 if not r_ else None
+                                                                          
+                                                                              
+        if day not in by_day:
+            t = vat.at(history, day) if dated else (history[-1] if history else vat.EMPTY)
+            by_day[day] = (vat.fractions(t) if t.get("vat_mode") else None, bool(t.get("vat_rate")))
+        explicit, enabled = by_day[day]
+        if explicit:
+            output, purchase, _ = explicit
+            row["funnel_vat_share"] = output
+            row["vat_buyouts"] = round(z("buyouts_sum") * output, 2)
+            row["vat_returns"] = round(float(m.get("returns_paid") or 0) * output, 2)
+        else:
+            r_ = vat_rate.get(nm, 0.0) if enabled else 0.0
+            output = purchase = r_ / (100 + r_)
+            if enabled and nm in vat_rate:
+                row["funnel_vat_share"] = output
+            row["vat_buyouts"] = row["vat_returns"] = 0 if not r_ else None
+        row["vat_orders"] = round(z("orders_sum_spp") * output, 2)
+        row["vat_deduct_orders"] = round(z("cost_orders") * purchase, 2)
+        row["vat_deduct_buyouts"] = round(z("cost") * purchase, 2)
+        row["vat_deduct_returns"] = round(z("returns_cost") * purchase, 2)
         if row["ads"] is not None:
             row["drr_orders"] = _div(row["ads"], s) if s else None
             row["drr_buyouts"] = _div(row["ads"], row["buyouts_sum_before_spp"]) if row["buyouts_sum_before_spp"] else None
@@ -365,7 +398,7 @@ def compute(c, acc_id: int, date_from: date, date_to: date) -> list[dict]:
     return drop(out, excluded(c, acc_id))                                                               
 
 
-def cached(c, acc_id: int, date_from: date, date_to: date, nm_ids: list[int] | None = None) -> list[dict]:
+def cached(c, acc_id: int, date_from: date, date_to: date, nm_ids: list[int] | None = None, *, abc_only=False) -> list[dict]:
     """Готовый агрегат из agg_nm_day, если период покрыт; иначе — расчёт на лету.
     nm_ids — только эти артикулы (фильтр в базе: у большого магазина не разбираем JSON всех артикулов)."""
     from ..materialize import ensure_cost_ready
@@ -377,11 +410,18 @@ def cached(c, acc_id: int, date_from: date, date_to: date, nm_ids: list[int] | N
         return _only(compute(c, acc_id, date_from, date_to), nm_ids)
     out = []
     flt = " AND nm_id = ANY(%s)" if nm_ids else ""
-    for r in c.execute("SELECT data FROM agg_nm_day WHERE account_id=%s AND day BETWEEN %s AND %s" + flt + " ORDER BY day, nm_id",
+                                                                                  
+    fields = ("nm_id, day, data->>'profit' profit, data->>'margin' margin, data->>'for_pay' for_pay"
+              if abc_only else "data")
+    for r in c.execute(f"SELECT {fields} FROM agg_nm_day WHERE account_id=%s AND day BETWEEN %s AND %s" + flt + " ORDER BY day, nm_id",
                        (acc_id, date_from, min(date_to, st["covered_to"])) + ((list(nm_ids),) if nm_ids else ())):
-        d = r["data"]
-        d["day"] = date.fromisoformat(d["day"])
-        out.append(d)
+        if abc_only:
+            r["year_month"] = r["day"].year * 100 + r["day"].month
+            out.append(r)
+        else:
+            d = r["data"]
+            d["day"] = date.fromisoformat(d["day"])
+            out.append(d)
     if date_to > st["covered_to"]:                                                                               
         from datetime import timedelta
         out += _only(compute(c, acc_id, st["covered_to"] + timedelta(days=1), date_to), nm_ids)

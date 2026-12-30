@@ -2,6 +2,7 @@
 
 import calendar
 import math
+from collections import Counter
 from ..config import today_msk
 from datetime import date, timedelta
 from decimal import Decimal
@@ -109,9 +110,10 @@ RATIO = {n for n, _, fmt, _ in ROWS if fmt == "pct"}
 
                                                                               
 ORDER_NOTE = ("Заказы и показатели по заказам рассчитываются из воронки WB. "
-              "Сумма после СПП — оценка: сумма воронки × доля цены после СПП из статистики того же артикула и дня. "
+              "Сумма после СПП — оценка. Берём скидку из статистики того же артикула и дня. "
+              "Если цены нет, используем последний подходящий замер витрины за этот день по Москве. "
               "Комиссия масштабируется по сумме, себестоимость и логистика — по количеству товаров. "
-              "Итоги складываются после расчёта по каждому артикулу и дню; при пропусках исходников зависимый расчёт пустой. "
+              "Расчёт идёт по артикулам и дням. При пропусках в исходных данных полный итог остаётся пустым. "
               "Отмены взяты из статистики; их отношение к заказам воронки не является когортным процентом отказов. "
               "Выкупы, возвраты и фактическая прибыль сохраняют свои источники.")
 _ORDER_LABELS = {
@@ -188,24 +190,83 @@ def periods(yesterday: date) -> dict:
             "I": (m_beg, yesterday), "J": (j_beg, j_end), "K": (k_beg, k_end), "M": (f_beg, yesterday)}
 
 
+def _buyout_window(p_from, p_to):
+    end = p_to - timedelta(days=p_to.isoweekday() % 7)
+    return (end - timedelta(days=27) if (p_to-p_from).days < 27 else p_from), end
+
+
 def _buyout_pct(weekly: list[dict], p_from: date, p_to: date) -> float:
-    """R14: доля выкупа по отчёту реализации за 4 полные недели (или за сам период, если он ≥ 28 дней):
-    (доставки при продажах − доставки при возвратах) / доставки при продажах."""
-    wd = p_to.isoweekday()
-    d_to = p_to - timedelta(days=0 if wd == 7 else wd)
-    d_from = d_to - timedelta(days=27) if (p_to - p_from).days < 27 else p_from
+    """R14: доля выкупа по отчёту реализации за полные отчётные недели."""
+    d_from, d_to = _buyout_window(p_from, p_to)
     to_c = sum(float(w["deliveries"] or 0) for w in weekly if w["date_from"] >= d_from and w["date_to"] <= d_to)
     fr_c = sum(float(w["returns"] or 0) for w in weekly if w["date_from"] >= d_from and w["date_to"] <= d_to)
     return _d(to_c - fr_c, to_c)
 
 
+def _profit_inputs(regime, vat_rate):
+    inputs = {"f_orders": "количество заказов из воронки", "f_orders_sum": "сумма заказов из воронки",
+              "f_cost_orders": "себестоимость на дату заказа", "f_commission_offer_orders": "комиссия WB",
+              "f_logistics_orders": "стоимость логистики"}
+    if regime in ("УСН доход", "УСН доходы-расходы"):
+        inputs["f_orders_sum_spp"] = "цена после СПП из статистики или с витрины того же артикула и дня"
+    if vat_rate > 0:
+        inputs.update(f_vat_orders="НДС с заказов", f_vat_deduct_orders="НДС к вычету")
+    return inputs
+
+
+def _track_daily_profit(rows, inputs, coverage, daily_inputs=None):
+    """Keep the operands of row 35 together for complete SKU-days only."""
+    fields = (*funnel_orders.KEYS, "ads_upd", "storage", "acceptance_sum", "showcase_orders")
+    for row in rows:
+        day = row["day"]
+        if day not in coverage:
+            coverage[day] = {"sums": {}, "reasons": Counter(), "examples": []}
+        bucket = coverage[day]
+        required = daily_inputs(day) if daily_inputs else inputs
+        missing = [key for key in required if row.get(key) is None]
+        if missing:
+            if row.get("nm_id") is not None:
+                bucket["reasons"].update(missing)
+                examples = bucket["examples"]
+                examples.append((row.get("f_orders") or 0, row["nm_id"], missing))
+                examples.sort(key=lambda item: (-item[0], item[1]))
+                del examples[5:]
+        else:
+            totals = bucket["sums"]
+            for key in fields:
+                v = row.get(key)
+                if v:
+                    totals[key] = totals.get(key, 0) + Decimal(str(v))
+                elif v is not None:
+                    totals.setdefault(key, 0)
+        yield row
+
+
+def _profit_period(coverage, start, end):
+    """Combine covered operands before applying period-specific buyout, tax and forecast."""
+    sums, reasons, examples = {}, Counter(), []
+    for day, bucket in coverage.items():
+        if start <= day <= end:
+            for field, value in bucket["sums"].items():
+                sums[field] = sums.get(field, 0) + value
+            reasons.update(bucket["reasons"])
+            examples.extend((qty, nm, missing, day) for qty, nm, missing in bucket["examples"])
+                                                                                           
+    selected = {}
+    for example in sorted(examples, key=lambda x: (-x[0], -x[3].toordinal(), x[1])):
+        selected.setdefault(example[1], example)
+        if len(selected) == 5:
+            break
+    return sums, reasons, selected.values()
+
+
 def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | None = None, custom: dict | None = None,
-            *, funnel_first: bool = False, order_source: str = "funnel") -> dict:
+            *, funnel_first: bool = False, order_source: str = "funnel", daily_profit_details: bool = False, monthly: bool = False) -> dict:
     """custom — свои окна {"имя": (с, по)} вместо колонок листа.
 
-    funnel_first — расширенное представление пяти дашбордов; order_source выбирает
+    funnel_first — расчёт для дашбордов и Главной WB; order_source выбирает
     основу экономики заказов. В дополнительных строках воронки пропуски null.
-    Номера финансовых строк и прежний контракт Главной сохраняются.
+    Номера финансовых строк сохраняются для вызывающих отчётов.
     """
     if order_source not in ("funnel", "statistics"):
         raise ValueError("Unknown dashboard order source")
@@ -214,35 +275,71 @@ def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | Non
     P = custom or periods(yesterday)
     lo = min(v[0] for v in P.values())
                                                                                                
-    from ..agg import real_week
-    weekly = [{**w, "date_from": date.fromisoformat(w["date_from"]), "date_to": date.fromisoformat(w["date_to"])}
-              for w in real_week.weekly_deliveries(c, shop, nm_ids) if w["date_from"]]
-    from ..agg import buyout
-    bp_orders = buyout.for_nms(c, shop, nm_ids) if buyout.needed(c, shop) else None                                                
-    tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1",
-                    (shop, yesterday)).fetchone() or {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0}
-    regime, rate = tax["regime"], float(tax["rate"])
-    vat_rate, vat_wb = float(tax["vat_rate"]), float(tax["vat_deduct_wb"])
-
+    from ..agg import buyout, real_week
+    bp_orders = buyout.for_nms(c, shop, nm_ids) if buyout.needed(c, shop) else None
+    weekly = []
+    if bp_orders is None:
+        windows = [_buyout_window(a, b) for a, b in P.values()]
+        first, last = min(a for a, _ in windows), max(b for _, b in windows)
+        weekly = [{**w, "date_from": date.fromisoformat(w["date_from"]), "date_to": date.fromisoformat(w["date_to"])}
+                  for w in real_week.weekly_deliveries(c, shop, nm_ids, first, last) if w["date_from"]]
+    from .. import vat as wb_vat
     hi = max(v[1] for v in P.values())
+    history = wb_vat.timeline(c, shop, max(hi, yesterday))
+    tax = wb_vat.at(history, yesterday, wb_vat.EMPTY) if history else wb_vat.EMPTY
+    regime = tax["regime"]
+    segments = {col: wb_vat.intervals(history, start, end) for col, (start, end) in P.items()}
+    ranges = dict(P)
+    for col, parts in segments.items():
+        if len(parts) > 1:
+            ranges.update({(col, i): (a, b) for i, (a, b, _) in enumerate(parts)})
     source = nm_day.iter_cached(c, shop, lo, hi, nm_ids)
+    has_vat = any(t.get("vat_rate") for parts in segments.values() for _, _, t in parts)
+    dated = any(t.get("vat_mode") for t in history)
+    inputs = _profit_inputs(regime, has_vat) if use_funnel else {}
+    if dated:
+        inputs.update(_profit_inputs("УСН доход", True))
+
+    from functools import lru_cache
+
+    @lru_cache(None)
+    def daily_inputs(day):
+        t = wb_vat.at(history, day)
+        if not t.get("vat_mode"):
+            return _profit_inputs(t["regime"], t["vat_rate"])
+        required = _profit_inputs(t["regime"], 0)
+        if wb_vat.fractions(t)[0]:
+            required["f_orders_sum_spp"] = inputs["f_orders_sum_spp"]
+        return required
+
+    coverage = {}
+    if daily_profit_details and (not use_funnel or not custom or any(a != b for a, b in P.values())):
+        raise ValueError("Daily profit details require individual funnel dashboard days")
     if funnel_first:
+        source = funnel_orders.report_rows(c, shop, lo, hi, nm_ids, source)
         costs = funnel_orders.cost_history(c, shop, hi, nm_ids) if use_funnel else {}
-        source = (funnel_orders.project(r, costs, vat_enabled=vat_rate > 0) for r in source)
-        sums = funnel_orders.sum_strict(source, P)
+        source = funnel_orders.finance_rows(c, shop, source, costs, vat_enabled=has_vat, financial=use_funnel)
+        if use_funnel and (daily_profit_details or monthly or not custom):
+            source = _track_daily_profit(source, inputs, coverage, daily_inputs if dated else None)
+        sums = funnel_orders.sum_strict(source, ranges)
     else:
-        sums = _period_sums(source, P)
+        sums = _period_sums(source, ranges)
     row_map = ({n: (lab, fmt, fn) for n, lab, fmt, fn in dashboard_rows(order_source)}
                if funnel_first else ROW)
 
-    cols = {}
-    for col, (a, b) in P.items():
+    def calculate(col, total, a, b, only_profit=False, setting=None):
+        parts = segments[col] if setting is None else []
+        t = setting or parts[-1][2]
+        regime, rate = t["regime"], float(t["rate"])
+        vat_rate, vat_wb = float(t["vat_rate"]), float(t["vat_deduct_wb"])
+        explicit = t.get("vat_mode")
+        output, purchase, services = wb_vat.fractions(t)
         k = 1.0
         if col == "M":                                             
             k = calendar.monthrange(b.year, b.month)[1] / ((b - a).days + 1)
         vals: dict[int, float] = {}
 
-        def S(key, total=sums[col], k=k):
+        def S(key):
             if funnel_first and key in funnel_orders.KEYS and total.get(key) is None:
                 raise _MissingOrderInput
             return k * float(total.get(key, 0))
@@ -259,6 +356,19 @@ def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | Non
 
         def ev(n, S=S, R=R, a=a, b=b):
             f = row_map[n][2]
+            if explicit:
+                if n == 33:
+                    return -R(17) * output if output else 0
+                if n == 34:
+                    return R(22) * purchase - (R(20) + R(21) + R(27) + R(23)) * services
+                if n == 61:
+                    return -R(40) * output
+                if n == 62:
+                    return R(50) * purchase - (R(44) + R(49) + R(55) + R(52)) * services
+                if n == 73:
+                    return R(71) * purchase
+                if n == 81:
+                    return R(61) + R(72)
             if f == "buyout_pct":
                 return bp_orders if bp_orders is not None else _buyout_pct(weekly, a, b)
             if f == "tax_orders":
@@ -266,6 +376,8 @@ def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | Non
                     return -rate * (R(17) + R(33))
                 if regime == "УСН доходы-расходы":
                     base = R(18) + R(23) + R(27) + R(33)
+                    if explicit:
+                        return -max(rate * (base + R(34)), (R(17) + R(33)) * .01)
                     return -(rate * base if rate * base > R(17) * 0.01 else R(17) * 0.01)
                 if regime in ("ОСНО", "ОСНО ИП (НДФЛ)"):
                     return _income_tax_estimate(R(18) + R(23) + R(27) + R(33) + R(34), regime, rate)
@@ -279,6 +391,8 @@ def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | Non
                     return -rate * (R(40) + vat + (R(44) if R(44) > 0 else 0) + ret)
                 if regime == "УСН доходы-расходы":
                     profit = (R(76) if f == "tax_returns" else R(47)) + R(55) + R(52) + vat
+                    if explicit:
+                        profit += R(82) if f == "tax_returns" else R(62)
                     floor = (R(40) + vat + ((R(44) if R(44) > 0 else 0) + ret if f == "tax_returns" else 0)) * 0.01
                     return -(max(rate * profit, floor) if profit > 0 else 0)
                 if regime in ("ОСНО", "ОСНО ИП (НДФЛ)"):
@@ -292,16 +406,74 @@ def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | Non
                 return R(62) + R(73)
             return f(S, R)
 
-        for n, (_, fmt, f) in row_map.items():
-            if f is not None:
+        if len(parts) > 1:
+                                                                               
+                                                                            
+            taxes = []
+            for i, (start, end, part_setting) in enumerate(parts):
+                subtotal = _profit_period(coverage, start, end)[0] if only_profit else sums[col, i]
+                if not any(value is not None for value in subtotal.values()):
+                    continue
+                taxes.append(calculate(col, subtotal, a, b, only_profit, part_setting))
+            if taxes:
+                for n in ((32, 33, 34) if only_profit else (32, 33, 34, 60, 61, 62, 72, 73, 80, 81, 82)):
+                    values = [part.get(n) for part in taxes]
+                    vals[n] = sum(values) if None not in values else None
+        for n in (35, 36) if only_profit else row_map:
+            if row_map[n][2] is not None:
                 try:
                     R(n)
                 except _MissingOrderInput:
                     pass
-        cols[col] = vals
+        return vals
 
+    cols = {col: calculate(col, sums[col], *bounds) for col, bounds in P.items()}
+    if monthly:
+        for col in P:
+            amounts = sums[col]
+            if amounts.get("nm_id") is None and amounts.get("f_orders") is None:
+                cols[col] = dict.fromkeys(cols[col])
+    partial = {}
+    gaps = {}
+    breakdown = {}
+    if use_funnel:
+        for col in P:
+            parts = cols[col]
+            if cols[col][35] is None:
+                total = sums[col]
+                if total.get("f_orders") is None or total.get("f_orders_sum") is None:
+                    gaps[col] = ["полный дневной отчёт о заказах из воронки WB"]
+                else:
+                    gaps[col] = [label for key, label in inputs.items() if total.get(key) is None]
+                    if has_vat and total.get("f_orders_sum_spp") is None and total.get("f_vat_orders") is None:
+                        if "f_orders_sum_spp" not in inputs:
+                            gaps[col].append("цена после СПП для расчёта НДС")
+                    if coverage:
+                        covered, reasons, examples = _profit_period(coverage, *P[col])
+                        known = int(covered.get("f_orders", 0))
+                        count = int(total["f_orders"])
+                        info = {"known": known, "total": count, "value": None, "pct": None,
+                                "examples": [{"nm_id": nm, "orders": int(qty), "day": str(day),
+                                              "missing": [inputs[k] for k in keys]}
+                                             for qty, nm, keys, day in examples],
+                                "reasons": [{"label": inputs[k], "products": v} for k, v in reasons.items()]}
+                        if 0 < known < count:
+                            values = calculate(col, covered, *P[col], only_profit=True)
+                            parts = values
+                            info["value"] = rounded(values[35], 2)
+                            if values.get(15):
+                                info["pct"] = rounded(values[36], 4)
+                        partial[col] = info
+            if daily_profit_details and parts[35] is not None:
+                                                                                                     
+                breakdown[col] = {key: rounded(parts[n], 2) for key, n in (
+                    ("gross", 12), ("expected", 15), ("commission", 20), ("logistics", 21),
+                    ("cost", 22), ("ads", 23), ("other", 27), ("tax", 30))}
+                breakdown[col]["qty"] = partial[col]["known"] if col in partial else int(parts[13])
+                breakdown[col]["showcase"] = int(coverage.get(P[col][0], {}).get("sums", {}).get("showcase_orders", 0))
     if custom:
-        return {"periods": {k: [str(v[0]), str(v[1])] for k, v in P.items()},
+        return {"profit_gaps": gaps, "profit_coverage": partial, "order_breakdown": breakdown,
+                "periods": {k: [str(v[0]), str(v[1])] for k, v in P.items()},
                 "values": {col: {n: cols[col][n] for n in cols[col]} for col in P}, "tax": regime}
 
     def change(x, y, n):
@@ -322,7 +494,8 @@ def compute(c, shop: int, yesterday: date | None = None, nm_ids: list[int] | Non
             row["L"] = rounded(change("J", "K", n), 4)
             row["N"] = rounded(change("M", "J", n), 4)
         out.append(row)
-    return {"periods": {k: [str(v[0]), str(v[1])] for k, v in P.items()}, "rows": out, "tax": regime}
+    return {"periods": {k: [str(v[0]), str(v[1])] for k, v in P.items()}, "rows": out, "tax": regime,
+            "profit_gaps": gaps, "profit_coverage": partial}
 
 
 def rounded(value, digits):

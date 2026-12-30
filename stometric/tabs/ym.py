@@ -33,7 +33,8 @@ def dash(c, shop, f):
     from ..sheets import ymdash
     y = min(f["date_to"], today_msk())
     res = ymdash.sheet(c, shop, max(f["date_from"], y - timedelta(days=89)), y, _skus(f, c, shop))
-    return {"columns": _day_cols(res, f"ПОКАЗАТЕЛИ (СНО: {res['tax']})"), "rows": res["rows"], "layout": "sheet", "empty": _empty(c, shop)}
+    return {"columns": _day_cols(res, f"ПОКАЗАТЕЛИ (СНО: {res['tax']})"), "order_profit_gaps": res.get("order_profit_gaps", {}),
+            "rows": res["rows"], "layout": "sheet", "empty": _empty(c, shop)}
 
 
 def dash_nm(c, shop, f):
@@ -62,7 +63,7 @@ def dash_nm(c, shop, f):
 HOME_ROWS = [("Заказы, ₽", "o_sum", "money"), ("Заказы, шт", "o_qty", "int"), ("Буст продаж по заказам, ₽", "o_boost", "money"),
              ("ДРР (буст) от заказов, %", "drr", "pct"), ("Выкупы, ₽", "b_sum", "money"), ("Выкупы, шт", "b_qty", "int"),
              ("Услуги Маркета по выкупам, ₽", "x_total", "money"), ("Себестоимость выкупов, ₽", "b_cost", "money"),
-             ("Прибыль по заказам с учётом % выкупа (оценка), ₽", "o_profit", "money"),
+             ("Оперативная прибыль по заказам с учётом выкупа, после налога (оценка), ₽", "o_profit", "money"),
              ("Оперативная прибыль по выкупам, ₽", "f_profit", "money")]
 
 
@@ -74,7 +75,8 @@ def home(c, shop, f):
     per = [("today", t, t), ("y", t - timedelta(days=1), t - timedelta(days=1)), ("y2", t - timedelta(days=2), t - timedelta(days=2))]
     r = ymdash.compute(c, shop, per[2][1], t, _skus(f, c, shop), per=per)
     V = r["V"]
-    rows = [{"label": lab, "fmt": fmt, "C": round(V["today"][k], 4), "D": round(V["y"][k], 4), "F": round(V["y2"][k], 4)} for lab, k, fmt in HOME_ROWS]
+    from ..sheets.dash5 import rounded
+    rows = [{"label": lab, "fmt": fmt, "C": rounded(V["today"][k], 4), "D": rounded(V["y"][k], 4), "F": rounded(V["y2"][k], 4)} for lab, k, fmt in HOME_ROWS]
     fmtd = lambda d: d.strftime("%d.%m")              
     cols = [{"field": "label", "title": "Ключевые показатели Яндекс Маркета", "type": "label"},
             {"field": "C", "title": f"Сегодня {fmtd(t)} (неполный)", "type": "rowfmt"},
@@ -260,9 +262,11 @@ def dash5(c, shop, f):
     a, b = P["M"]
     k = calendar.monthrange(b.year, b.month)[1] / ((b - a).days + 1)
     from collections import defaultdict
-    V["M"] = defaultdict(float, {key: (v if key in ADD else v * k) for key, v in V["M"].items()})
+    V["M"] = defaultdict(float, {key: (v if v is None or key in ADD else v * k) for key, v in V["M"].items()})
 
     def chg(x, z, key, fmt):
+        if V[x][key] is None or V[z][key] is None:
+            return None
         if fmt == "pct":
             return V[x][key] - V[z][key]
         return V[x][key] / V[z][key] - 1 if V[z][key] else 0
@@ -273,10 +277,10 @@ def dash5(c, shop, f):
             for col in P:
                 if key.startswith("st_") and col != "C":
                     continue
-                row[col] = round(V[col][key], 4 if fmt == "pct" else 2)
+                row[col] = d5.rounded(V[col][key], 4 if fmt == "pct" else 2)
             if not key.startswith("st_"):
-                row.update(E=round(chg("C", "D", key, fmt), 4), H=round(chg("F", "G", key, fmt), 4),
-                           L=round(chg("J", "K", key, fmt), 4), N=round(chg("M", "J", key, fmt), 4))
+                row.update(E=d5.rounded(chg("C", "D", key, fmt), 4), H=d5.rounded(chg("F", "G", key, fmt), 4),
+                           L=d5.rounded(chg("J", "K", key, fmt), 4), N=d5.rounded(chg("M", "J", key, fmt), 4))
         rows.append(row)
     fmtp = lambda a, b: f"{a:%d.%m}" + ("" if a == b else f" – {b:%d.%m}")              
     months = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]

@@ -105,7 +105,7 @@ class Morning(unittest.TestCase):
         db=DB()
         with patch.object(tabcache,'compute_store',side_effect=self.store),patch.object(tabcache,'_recent_dashboard_filters',side_effect=RuntimeError('private details')):
             tabcache.precompute(db,3,self.logs.append)
-        self.assertEqual(len([x for x in self.stored if x[1] in tabcache.ORDER_SOURCE_TABS]),10)
+        self.assertEqual(len([x for x in self.stored if x[1] in tabcache.ORDER_SOURCE_TABS]),2*len(tabcache.ORDER_SOURCE_TABS))
         self.assertNotIn('private details',''.join(self.logs));self.assertEqual(db.rollbacks,1)
     def test_other_marketplaces_do_not_duplicate_jobs_or_read_wb_history(self):
         for mp in ('ozon','ym'):
@@ -145,6 +145,11 @@ class Sql(unittest.TestCase):
             news=Path('stometric/migrations/134_dashboard_precompute_news.sql').read_text();c.raw(news);c.raw(news)
             rows=c.execute('SELECT tabs FROM service_news').fetchall()
             self.assertEqual(rows, [])
+            current=Path('stometric/migrations/244_wb_monthly_reports.sql').read_text()
+            c.raw(current)
+            c.raw(current)
+            added=c.execute("SELECT tabs FROM service_news WHERE title LIKE 'Дашборды WB по месяцам%%'").fetchall()
+            self.assertEqual(added, [])
 
 
 if __name__=='__main__':unittest.main()

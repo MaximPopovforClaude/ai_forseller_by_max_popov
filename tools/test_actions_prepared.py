@@ -27,11 +27,12 @@ def fixture(mp='wb'):
     rows = []
     for nm in (101, 102):
         row = {'nm_id': nm, 'vendor_code': str(nm), 'orders': {}, 'actions': {},
-               'ads': {}, 'price_spp_days': {}, 'plan': 10, 'margin_pct': .2}
+               'ads': {}, 'price_spp_days': {}, 'price_before_spp_days': {}, 'plan': 10, 'margin_pct': .2}
         for i, d in enumerate(days):
             row['orders'][d] = (70 if i == 50 else 1) if nm == 101 else 2
             row['actions'][d] = [{'id': i, 'kind': 'auto:promo_day'}]
             row['ads'][d] = {'all': 10, 'search': 7, 'rec': 3, 'osum': 100}
+            row['price_before_spp_days'][d] = None if i == 3 else 98.75
             row['price_spp_days'][d] = None if i == 3 else 80
         rows.append(row)
     return {'days': days[:60], 'rows': rows, 'mp': mp, 'kinds': [], 'month': '2026-11-01'}
@@ -46,7 +47,7 @@ class Rules(unittest.TestCase):
                 self.assertEqual(out['days'], original['days'][:days])
                 for row in out['rows']:
                     old = next(r for r in original['rows'] if r['nm_id'] == row['nm_id'])
-                    for field in ('orders', 'actions', 'ads', 'price_spp_days'):
+                    for field in ('orders', 'actions', 'ads', 'price_spp_days', 'price_before_spp_days'):
                         count = days + (field == 'orders' and mp == 'wb')
                         expected = {d: old[field][d] for d in list(old[field])[:count]}
                         self.assertEqual(row[field], expected)

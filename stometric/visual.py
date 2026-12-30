@@ -200,6 +200,37 @@ def _yadisk(url: str) -> list[tuple[str, bytes, str]]:
     return out
 
 
+def google_brief(url):
+    parsed = urlparse(url)
+    match = re.fullmatch(r"/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{8,200})(?:/[^?]*)?", parsed.path)
+    if parsed.scheme != "https" or parsed.netloc != "docs.google.com" or not match:
+        raise VisualError("Вставьте ссылку на документ Google Docs.")
+    target = f"https://docs.google.com/document/d/{match[1]}/export?format=txt"
+    try:
+        for _ in range(5):
+            with httpx.stream("GET", target, timeout=20, follow_redirects=False) as response:
+                if response.is_redirect and response.headers.get("location"):
+                    next_url = response.url.join(response.headers["location"])
+                    if next_url.scheme != "https" or not (next_url.host == "docs.google.com" or (next_url.host or "").endswith(".googleusercontent.com")):
+                        break
+                    target = str(next_url)
+                    continue
+                if response.status_code != 200 or "text/plain" not in response.headers.get("content-type","").lower():
+                    break
+                raw = bytearray()
+                for part in response.iter_bytes(chunk_size=8192):
+                    raw.extend(part)
+                    if len(raw)>800000:
+                        raise VisualError("ТЗ превышает 200 000 знаков.")
+                text = raw.decode("utf-8-sig").strip()
+                if not text or len(text)>200000:
+                    raise VisualError("ТЗ должно содержать от 1 до 200 000 знаков.")
+                return text
+    except (httpx.HTTPError, UnicodeError):
+        raise VisualError("Не удалось прочитать текст Google Документа. Повторите или загрузите файл.") from None
+    raise VisualError("Google не открыл документ. Дайте доступ по ссылке на чтение или загрузите файл ТЗ.")
+
+
 def fetch_link(url: str, want: str) -> list[tuple[str, bytes, str]]:
     """Скачать по ссылке: [(имя, байты, content-type)]. want: 'images' (папка → все фото) или 'one' (паспорт — один документ)."""
     url = url.strip()

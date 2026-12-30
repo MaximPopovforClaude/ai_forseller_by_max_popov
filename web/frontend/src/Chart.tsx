@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import ReactECharts from "echarts-for-react";
 import type { TabData } from "./api";
 
+const SVG_CHART = { renderer: "svg" as const };
+
 const MAX = 5;
 const NUMERIC = new Set(["int", "money", "num", "pct", "share"]);
 const NOT_METRIC = new Set(["nm_id", "imt_id", "subject_id", "year_week", "year_month"]);
@@ -164,7 +166,7 @@ export function ChartPanel({ data, dark }: { data: TabData; dark: boolean }) {
           })}
         </div>
       )}
-      {show && option && <ReactECharts option={option} theme={dark ? "dark" : undefined} style={{ height: 280 }} notMerge />}
+      {show && option && <ReactECharts opts={SVG_CHART} option={option} theme={dark ? "dark" : undefined} style={{ height: 280 }} notMerge />}
       {show && !option && <div className="hint">Выберите столбцы для графика</div>}
     </div>
   );

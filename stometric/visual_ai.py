@@ -1,5 +1,6 @@
 """Self-hosted application component."""
 
+from contextlib import nullcontext
 import io
 import json
 import threading
@@ -185,37 +186,51 @@ def step_passport(c, shop: int, p: dict) -> str:
                        
 def _comp_list(c, shop: int, p: dict, key_phrase: str | None) -> list[dict]:
     from . import market
-    out, seen = [], {p["nm_id"]}
-    for x in (p["competitors"] or {}).get("manual") or []:
-        if x not in seen:
-            seen.add(x)
-            out.append({"id": int(x), "src": "добавлен вручную"})
+    settings = p.get("competitors") or {}
+    excluded = {int(x) for x in settings.get("excluded") or [] if str(x).isdigit()}
+    seen = excluded | {p["nm_id"]}
+    out = []
+
+    def add(nm, source, row=None):
+        if len(out) >= COMPS or not str(nm).isdigit() or int(nm) <= 0 or int(nm) in seen:
+            return False
+        seen.add(int(nm))
+        row = row or {}
+        out.append({"id": int(nm), "src": source, "name": row.get("name"), "proceeds": row.get("proceeds")})
+        return True
+
+    for nm in settings.get("manual") or []:
+        add(nm, "добавлен вручную")
     if p["nm_id"]:
-        for r in c.execute("SELECT comp_nm_id FROM competitors WHERE account_id=%s AND nm_id=%s ORDER BY created_at", (shop, p["nm_id"])):
-            if int(r["comp_nm_id"]) not in seen:
-                seen.add(int(r["comp_nm_id"]))
-                out.append({"id": int(r["comp_nm_id"]), "src": "наш список конкурентов"})
-    tok = market.shop_token(c, shop)
-    if tok:
-        excl = set((p["competitors"] or {}).get("excluded") or [])
+        for row in c.execute("SELECT comp_nm_id FROM competitors WHERE account_id=%s AND nm_id=%s ORDER BY created_at", (shop, p["nm_id"])):
+            add(row["comp_nm_id"], "наш список конкурентов")
+    if len(out) >= COMPS:
+        return out
+
+    errors = []
+    tok = market.report_token(c, shop)
+    search = (key_phrase or p.get("title") or "").strip()
+    if tok and search:
         try:
-            if key_phrase:
-                res = market.products(c, tok, {"wb_search": key_phrase, "period": 30}, "proceeds,orders,price", ttl_h=24)
-                for r in sorted(res.get("rows") or [], key=lambda r: -(r.get("proceeds") or 0))[:4]:
-                    if int(r["id"]) not in seen and int(r["id"]) not in excl:
-                        seen.add(int(r["id"]))
-                        out.append({"id": int(r["id"]), "name": r.get("name"), "proceeds": r.get("proceeds"), "src": f"лидер выдачи «{key_phrase}»"})
-            if p["nm_id"]:
-                res = market.products(c, tok, {"similar": p["nm_id"], "period": 30}, "proceeds,orders", ttl_h=24)
-                for r in sorted(res.get("rows") or [], key=lambda r: -(r.get("proceeds") or 0)):
-                    if len(out) >= COMPS:
-                        break
-                    if int(r["id"]) not in seen and int(r["id"]) not in excl:
-                        seen.add(int(r["id"]))
-                        out.append({"id": int(r["id"]), "name": r.get("name"), "proceeds": r.get("proceeds"), "src": "похожий, лидер по выручке"})
-        except market.WildboxError:
-            pass
-    return out[:COMPS]
+            result = market.products(c, tok, {"wb_search": search, "period": 30}, "proceeds,orders,price", ttl_h=24)
+            added = 0
+            for row in sorted(result["rows"], key=lambda r: r.get("proceeds") or 0, reverse=True):
+                added += add(row["id"], f"выдача по запросу «{search}»", row)
+                if added == 4 or len(out) >= COMPS:
+                    break
+        except market.WildboxError as exc:
+            errors.append(str(exc))
+    if p["nm_id"] and len(out) < COMPS:
+        result = market.suggest(c, shop, p["nm_id"])
+        if result.get("error"):
+            errors.append(result["error"])
+        for row in sorted(result["rows"], key=lambda r: r.get("proceeds") or 0, reverse=True):
+            add(row["id"], "похожий товар WB", row)
+    if not out:
+        detail = " ".join(dict.fromkeys(errors)) or (
+            "По выбранному товару не нашлось подходящих карточек." if tok else market.NO_KEY)
+        raise StepError(f"Не удалось подобрать конкурентов. {detail} Можно добавить артикулы вручную.")
+    return out
 
 
 def _wb_card(c, nm: int) -> dict | None:
@@ -277,8 +292,6 @@ def _reviews_pub(imt: int | None) -> dict:
 def step_competitors(c, shop: int, p: dict) -> str:
     key_phrase = _main_key(c, shop, p)
     comps = _comp_list(c, shop, p, key_phrase)
-    if not comps:
-        raise StepError("Нет конкурентов: подключите Wildbox или добавьте артикулы конкурентов вручную")
     TMP.mkdir(parents=True, exist_ok=True)
     got = []
     for i, x in enumerate(comps, 1):
@@ -481,80 +494,164 @@ def jobs(c, pid: int) -> dict:
     return {r["step"]: r for r in c.execute("SELECT step, state, error, summary, started_at, finished_at FROM vis_jobs WHERE project_id=%s", (pid,))}
 
 
-def start(shop: int, pid: int, steps: list[str], uid: int | None, first_n: int = 3, render: dict | None = None, resume: bool = False) -> bool:
-    """Self-hosted application component."""
-    with db.connect() as c:
-        busy = c.execute("""SELECT 1 FROM vis_jobs WHERE project_id=%s AND state='running' AND started_at > now() - interval '40 minutes'""",
-                         (pid,)).fetchone()
-        if busy and not resume:
-            return False
-        for s in steps + (["render"] if render else []):
-            c.execute("""INSERT INTO vis_jobs(project_id,step,state) VALUES (%s,%s,'running') ON CONFLICT (project_id,step)
-                         DO UPDATE SET state='running', error=NULL, summary='в очереди', started_at=now(), finished_at=NULL""", (pid, s))
-        c.commit()
+def _editor(c, shop, uid):
+    from . import auth
+    u = c.execute("SELECT id,is_active,is_superadmin FROM users WHERE id=%s", (uid,)).fetchone()
+    if not u or not u["is_active"] or not auth.can(auth.shop_role(c, u, shop), "editor"):
+        raise StepError("У автора больше нет права редактора в этом магазине")
 
-    def run():
-        with db.connect() as c2:
-            c2._ai_actor_id = uid
-            for i, s in enumerate(steps):
-                try:
-                    c2.execute("UPDATE vis_jobs SET summary=%s, started_at=now() WHERE project_id=%s AND step=%s",
-                               ("жду ответ нейросети" if s != "competitors" else None, pid, s))
-                    c2.commit()
-                    _CUR.pid, _CUR.step = pid, s
-                    p = visual.project(c2, shop, pid)
-                    fn = RUN[s]
-                    txt = fn(c2, shop, p, uid) if s == "brief" else fn(c2, shop, p, first_n) if s == "goals" else fn(c2, shop, p)
-                    visual.touch(c2, pid)
-                    c2.execute("UPDATE vis_jobs SET state='done', summary=%s, finished_at=now() WHERE project_id=%s AND step=%s", (txt, pid, s))
-                    c2.commit()
-                except Exception as e:                
-                    c2.rollback()
-                    msg = str(e)[:400] if isinstance(e, (StepError, visual.VisualError)) else f"{type(e).__name__}: {str(e)[:300]}"
-                    c2.execute("UPDATE vis_jobs SET state='error', error=%s, finished_at=now() WHERE project_id=%s AND step=%s", (msg, pid, s))
-                    for rest in steps[i + 1:]:
-                        c2.execute("UPDATE vis_jobs SET state='error', error='не выполнено: ошибка на предыдущем шаге', finished_at=now() "
-                                   "WHERE project_id=%s AND step=%s", (pid, rest))
-                    if render:
-                        c2.execute("UPDATE vis_jobs SET state='error', error='не выполнено: ошибка на предыдущем шаге', finished_at=now() "
-                                   "WHERE project_id=%s AND step='render'", (pid,))
-                    c2.commit()
-                    return
-            if render:
-                from . import visual_render as vr
-                try:
-                    n = vr.auto(c2, shop, pid, uid, render.get("models") or [], render.get("scope") or "all")
-                    c2.execute("UPDATE vis_jobs SET state='done', summary=%s, finished_at=now() WHERE project_id=%s AND step='render'",
-                               (f"ТЗ согласовано автоматически, рисую {n} картинок — вкладка «5. Отрисовка»", pid))
-                    c2.commit()
+
+def _batch_reference(pid, row):
+    return f"{pid}:{row['batch_id']}:{row['step']}:{row['attempt']}"
+
+
+def _agent_reference(c, shop, pid, row):
+    from .platform_agents import receipt_state, recover
+    reference = _batch_reference(pid, row)
+    previous = receipt_state(c, shop, "visual_step", reference)
+    if not previous:
+        if row['summary'] != 'в очереди':
+            raise StepError('Итог предыдущего вызова ИИ не подтверждён.')
+        return reference
+    if previous["finished_at"] is None:
+        recover(c, shop)
+        previous = receipt_state(c, shop, "visual_step", reference)
+                                                                             
+                                                                            
+    if previous["started_at"] is not None or previous["failure"] != "worker_stopped":
+        raise StepError("Итог предыдущего вызова ИИ не подтверждён. Автоматического повтора нет.")
+    row = c.execute("""UPDATE vis_jobs SET attempt=attempt+1
+        WHERE project_id=%s AND step=%s AND batch_id=%s AND state='running'
+        RETURNING batch_id,step,attempt""", (pid, row["step"], row["batch_id"])).fetchone()
+    return _batch_reference(pid, row)
+
+
+def _fail_batch(c, pid, row, message):
+    step, batch = row["step"], row["batch_id"]
+    c.execute("""UPDATE vis_jobs SET state='error', error=%s, finished_at=now()
+        WHERE project_id=%s AND step=%s AND state='running' AND batch_id IS NOT DISTINCT FROM %s""",
+              (message[:400], pid, step, batch))
+    c.execute("""UPDATE vis_jobs SET state='error', error='не выполнено: ошибка на предыдущем шаге',
+                              finished_at=now()
+        WHERE project_id=%s AND state='running' AND batch_id IS NOT DISTINCT FROM %s""", (pid, batch))
+    c.commit()
+
+
+def _run_project(shop, pid):
+    from .aireport import SUBSCRIPTION
+    from .platform_agents import AgentDenied, AgentAlreadyStarted, execution
+    with db.connect() as c:
+                                                                             
+                                                                             
+        lease = c.execute("SELECT pg_try_advisory_lock(91311,%s) AS locked", (pid,)).fetchone()
+        if not lease["locked"]:
+            return
+        rows = c.execute("""SELECT step,batch_id,requested_by,parameters,attempt,summary FROM vis_jobs
+                           WHERE project_id=%s AND state='running' ORDER BY step_order,step""",
+                         (pid,)).fetchall()
+        c.commit()
+        for row in rows:
+            step, uid, parameters = row["step"], row["requested_by"], row["parameters"]
+            try:
+                if row["batch_id"] is None or uid is None or parameters is None:
+                    raise StepError("Предыдущий запуск не содержит подтверждения автора и отправки. Автоматического повтора нет.")
+                _editor(c, shop, uid)
+                c._ai_actor_id = uid
+                p = visual.project(c, shop, pid)
+                if p.get("archived"):
+                    raise StepError("Проект в архиве")
+                key = _key(c, shop)
+                if step == "render":
+                    from . import visual_render as vr
+                    render = parameters["render"]
+                    n = vr.auto(c, shop, pid, uid, render.get("models") or [], render.get("scope") or "all")
+                    txt = f"ТЗ согласовано автоматически, рисую {n} картинок — вкладка «5. Отрисовка»"
+                    c.execute("""UPDATE vis_jobs SET state='done',summary=%s,finished_at=now()
+                                WHERE project_id=%s AND step=%s AND batch_id=%s""", (txt, pid, step, row["batch_id"]))
+                    c.commit()
                     vr.kick()
-                except Exception as e:                
-                    c2.rollback()
-                    c2.execute("UPDATE vis_jobs SET state='error', error=%s, finished_at=now() WHERE project_id=%s AND step='render'",
-                               (str(e)[:400], pid))
-                    c2.commit()
-    threading.Thread(target=run, daemon=True).start()
+                    continue
+                scope = nullcontext()
+                if key == SUBSCRIPTION:
+                    reference = _agent_reference(c, shop, pid, row)
+                    role = {"competitors": "competitors", "goals": "funnel"}.get(step, "visual")
+                    scope = execution(shop, role, "visual_step", actor_id=uid, lane="interactive",
+                                      reference=reference, subject={"project_id":pid, "step":step, "nm_id":p["nm_id"]})
+                elif row["summary"] != "в очереди":
+                    raise StepError("Итог предыдущего вызова ИИ не подтверждён. Автоматического повтора нет.")
+                c.execute("""UPDATE vis_jobs SET summary=%s,started_at=now()
+                             WHERE project_id=%s AND step=%s AND batch_id=%s""",
+                          ("готовлю досье", pid, step, row["batch_id"]))
+                c.commit()
+                _CUR.pid, _CUR.step = pid, step
+                with scope as run:
+                    fn = RUN[step]
+                    if step == "brief":
+                        txt = fn(c, shop, p, uid)
+                    elif step == "goals":
+                        txt = fn(c, shop, p, parameters["first_n"])
+                    else:
+                        txt = fn(c, shop, p)
+                    visual.touch(c, pid)
+                    c.execute("""UPDATE vis_jobs SET state='done',summary=%s,finished_at=now()
+                                 WHERE project_id=%s AND step=%s AND batch_id=%s""",
+                              (txt, pid, step, row["batch_id"]))
+                    c.commit()
+                    if run:
+                        run.result({"project_id":pid, "step":step})
+            except Exception as error:
+                c.rollback()
+                known = (StepError, visual.VisualError, AgentDenied, AgentAlreadyStarted)
+                message = str(error) if isinstance(error, known) else "Не удалось завершить ИИ-шаг"
+                _fail_batch(c, pid, row, message)
+                return
+            finally:
+                _CUR.pid, _CUR.step = None, None
+
+
+def _kick_project(shop, pid):
+    threading.Thread(target=_run_project, args=(shop, pid), daemon=True).start()
+
+
+def start(shop: int, pid: int, steps: list[str], uid: int | None, first_n: int = 3, render: dict | None = None) -> bool:
+    """Persist the authorized project batch before starting its worker."""
+    from uuid import uuid4
+    with db.connect() as c:
+        locked = c.execute("SELECT id FROM vis_projects WHERE id=%s AND account_id=%s FOR UPDATE",
+                           (pid, shop)).fetchone()
+        if not locked:
+            return False
+        try:
+            _editor(c, shop, uid)
+        except StepError:
+            return False
+        from . import assistant
+        if not assistant.access(c, shop, uid).get("ok"):
+            return False
+        if c.execute("SELECT 1 FROM vis_jobs WHERE project_id=%s AND state='running'", (pid,)).fetchone():
+            return False
+        queued = [step for step in STEPS if step in steps] + (["render"] if render else [])
+        batch = uuid4()
+        parameters = json.dumps({"first_n":first_n, "render":render})
+        for order, step in enumerate(queued):
+            c.execute("""INSERT INTO vis_jobs(project_id,step,state,summary,batch_id,requested_by,step_order,parameters)
+                         VALUES (%s,%s,'running','в очереди',%s,%s,%s,%s::jsonb)
+                         ON CONFLICT (project_id,step) DO UPDATE SET state='running',error=NULL,summary='в очереди',
+                             started_at=now(),finished_at=NULL,batch_id=EXCLUDED.batch_id,
+                             requested_by=EXCLUDED.requested_by,step_order=EXCLUDED.step_order,
+                             parameters=EXCLUDED.parameters,attempt=1""", (pid, step, batch, uid, order, parameters))
+        c.commit()
+    if queued:
+        _kick_project(shop, pid)
     return True
 
 
 def resume_all():
-    """После перезапуска сайта: шаги, которые шли в прерванном процессе, — продолжить с первого незаконченного (один процесс из всех:
-    кто первым «перевзвёл» started_at, тот и запускает). Отрисовку после ТЗ («Все шаги + отрисовка») не продолжаем — её настройки
-    были в памяти: шаг помечаем ошибкой «запустите заново»."""
+    """Only queue unstarted steps. The worker refuses to repeat a possible send."""
     with db.connect() as c:
-        rows = c.execute("""UPDATE vis_jobs SET started_at=now(), summary='перезапуск после обновления сайта'
-                            WHERE state='running' AND started_at < now() - interval '20 seconds' RETURNING project_id, step""").fetchall()
-        c.execute("""UPDATE vis_jobs SET state='error', error='сайт обновлялся — нажмите «Все шаги + отрисовка» ещё раз или рисуйте во вкладке «Отрисовка»',
-                     finished_at=now() WHERE step='render' AND state='running'""")
-        c.commit()
-        by = {}
-        for r in rows:
-            if r["step"] in STEPS:
-                by.setdefault(r["project_id"], []).append(r["step"])
-        for pid, steps in by.items():
-            p = c.execute("SELECT account_id, goals FROM vis_projects WHERE id=%s", (pid,)).fetchone()
-            if not p:
-                continue
-            fn = int(((p["goals"] or {}).get("first_n")) or 3)
-            start(p["account_id"], pid, [x for x in STEPS if x in steps], None, fn, resume=True)
-    return by
+        pending = c.execute("""SELECT j.project_id,p.account_id,array_agg(j.step ORDER BY j.step_order,j.step) AS steps
+                               FROM vis_jobs j JOIN vis_projects p ON p.id=j.project_id
+                               WHERE j.state='running' GROUP BY j.project_id,p.account_id""").fetchall()
+    for row in pending:
+        _kick_project(row["account_id"], row["project_id"])
+    return {row["project_id"]:row["steps"] for row in pending}

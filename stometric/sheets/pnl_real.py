@@ -3,6 +3,7 @@
 from collections import defaultdict
 
 from ..agg import real_week
+from .. import vat
 
 
                                                                                                                       
@@ -138,16 +139,16 @@ def calc(a: dict, tax: dict) -> dict:
     r21 = -(r4 - (r17 + r19 - r25))
     r23 = -(r5 - (r17 + r19 - r25))
     reg, rate = tax["regime"], float(tax["rate"])
-    vat_rate, vat_wb = float(tax["vat_rate"]), float(tax["vat_deduct_wb"])
-    r55 = -(r10 + r12) * vat_rate / (1 + vat_rate) if vat_rate else 0.0
+    output, purchase, services = vat.fractions(tax)
+    r55 = -r5 * output
     base = r5 + r55 + r18 + r20 + (r23 if r23 > 0 else 0)
-    r56 = 0.0 if "УСН" in reg else vat_wb / (1 + vat_wb) * (r23 + r28 + r39 + r40 + r41 + r45 + r46) * -1                                                          
-    if tax.get("cost_vat") and "УСН" not in reg and vat_rate:                                                                    
-        r56 += r47 * vat_rate / (1 + vat_rate)
+                                                                            
+                                                                 
+    r56 = r47 * purchase - (r23 + r28 + r39 + r40 + r41 + r45 + r46) * services
     if reg == "УСН доход":
         r54 = -rate * base
     elif reg == "УСН доходы-расходы":
-        prof = r51 + r55
+        prof = r51 + r55 + r56
         r54 = -(max(rate * prof, base * 0.01) if prof > 0 else 0)
     elif reg == "ОСНО":                                                                                      
         r54 = -rate * max(0.0, r51 + r55 + r56)
@@ -179,8 +180,11 @@ def days_sum(day: dict[str, float], a: str, b: str) -> float:
     return sum(day.get((d0 + _td(days=i)).isoformat(), 0.0) for i in range((d1 - d0).days + 1))
 
 
-def compute(c, shop: int, weeks: int = 12, monthly: bool = False, ads_mode: str = "deduct") -> dict:
+def compute(c, shop: int, weeks: int = 12, monthly: bool = False, ads_mode: str = "deduct",
+            *, comparison: bool = False, scenario: dict | None = None) -> dict:
     """ads_mode: deduct — реклама = удержания «Продвижение»/«Медиа» в отчёте реализации (как в эталоне); fact — по факту открутки (УПД)."""
+    if comparison and (not monthly or not 1 <= weeks <= 12):
+        raise ValueError("Для сравнения выберите от 1 до 12 месяцев")
     groups = real_week.cached(c, shop)
     tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s ORDER BY valid_from DESC LIMIT 1", (shop,)).fetchone() \
         or {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0}
@@ -188,6 +192,11 @@ def compute(c, shop: int, weeks: int = 12, monthly: bool = False, ads_mode: str 
     periods = {key(g) for g in groups if g["date_from"]}
     per = sorted(periods, reverse=True)[:weeks]
     shown = list(per)
+    if comparison and shown:
+                                                                                 
+        y, m = map(int, shown[0].split("-"))
+        calendar = [divmod(y * 12 + m - 1 - i, 12) for i in range(weeks)]
+        shown = [f"{yr:04}-{month + 1:02}" for yr, month in calendar]
     years_needed = {p[:4] for p in shown}
                                                                                   
     per = sorted({p for p in periods if p[:4] in years_needed}, reverse=True)
@@ -219,13 +228,6 @@ def compute(c, shop: int, weeks: int = 12, monthly: bool = False, ads_mode: str 
                                                              
         for p, amounts in A.items():
             WK[p][p] = amounts.copy()
-    rows = []
-
-    def row(n, label, fn, fmt="money"):
-        vals = {p: fn(A[p], p) for p in per}
-        rows.append({"row": n, "label": label, "fmt": fmt, **vals})
-        return vals
-
     if ads_mode == "fact" and wk_to:
         day = ads_fact(c, shop, min(wk_to), max(wk_to.values()))
         for p in per:
@@ -242,50 +244,67 @@ def compute(c, shop: int, weeks: int = 12, monthly: bool = False, ads_mode: str 
                 A[p]["ads"] += x
     hist = c.execute("SELECT * FROM tax_settings WHERE account_id=%s ORDER BY valid_from", (shop,)).fetchall()
 
-    def tax_at(day: str) -> dict:
-        """СНО на дату: последняя запись с началом не позже; раньше первой записи — первая."""
-        cur = None
-        for t in hist:
-            if t["valid_from"].isoformat() <= day:
-                cur = t
-        return cur or (hist[0] if hist else tax)
+                                                                          
+                                                                           
+    def render(settings, history):
+        return _render(A, WK, wk_to, items, per, shown, monthly, settings, history, comparison, ads_mode)
 
+    result = render(tax, hist)
+    if comparison and scenario:
+        result["scenario"] = render(scenario, [])
+    return result
+
+
+def _taxed_periods(A, WK, wk_to, per, tax, hist):
+    """Apply changes on the last day of the report week, including a mixed month."""
+    settings = {w: vat.at(hist, end, tax) for w, end in wk_to.items()}
+    weekly = {w: calc(a, settings[w]) for weeks in WK.values() for w, a in weeks.items()}
+    ytd_ndfl(weekly, list(weekly), lambda w: settings[w]["regime"] == IP)
     R = {}
     for p in per:
-        taxes = {w: tax_at(wk_to[w]) for w in WK[p]}
-        R[p] = calc(A[p], next(iter(taxes.values())) if taxes else tax)
-        if len({id(t) for t in taxes.values()}) > 1:                                                                          
+        weeks = WK[p]
+        selected = [settings[w] for w in weeks]
+        R[p] = calc(A[p], selected[0] if selected else tax)
+        if any(t["regime"] == IP or t is not selected[0] for t in selected):
             for n in (53, 54, 55, 56):
-                R[p][n] = sum(calc(WK[p][w], t)[n] for w, t in taxes.items())
+                R[p][n] = sum(weekly[w][n] for w in weeks)
             R[p][57] = R[p][51] + R[p][53]
             R[p][58] = _d(R[p][57], R[p][4])
-                                                                               
-                                                                              
-    weekly = {w: calc(a, tax_at(wk_to[w])) for weeks_ in WK.values() for w, a in weeks_.items()}
-    ytd_ndfl(weekly, list(weekly), lambda w: tax_at(wk_to[w])["regime"] == IP)
-    for p in per:
-        if any(tax_at(wk_to[w])["regime"] == IP for w in WK[p]):
-            for n in (53, 54, 55, 56):
-                R[p][n] = sum(weekly[w][n] for w in WK[p])
-            R[p][57] = R[p][51] + R[p][53]
-            R[p][58] = _d(R[p][57], R[p][4])
+    return R
+
+
+def _render(A, WK, wk_to, items, per, shown, monthly, tax, hist, comparison, ads_mode):
+    rows = []
+    R = _taxed_periods(A, WK, wk_to, per, tax, hist)
     per = shown
     years = []
-    if monthly:                                                                                                                                             
-        for y in sorted({p[:4] for p in per}, reverse=True):
-            ms = [p for p in per if p[:4] == y]
-            Y = f"Y{y}"
+    if monthly:
+                                                                                               
+        totals = []
+        if comparison and per:
+            ms = [p for p in per if p in R]
+            label = "Итого" if len(ms) == len(per) else f"Итого ({len(ms)} из {len(per)} мес.)"
+            totals.append(("total", label, ms))
+        elif not comparison:
+            for y in sorted({p[:4] for p in per}, reverse=True):
+                ms = [p for p in per if p[:4] == y]
+                label = f"{y}, итого" if len(ms) == 12 else f"{y}, итого ({ms[-1][5:7]}–{ms[0][5:7]})"
+                totals.append((f"Y{y}", label, ms))
+        for field, label, ms in totals:
+            aggregate = defaultdict(float)
             for p in ms:
                 for k, v in A[p].items():
-                    A[Y][k] += v
-            R[Y] = calc(A[Y], tax_at(f"{y}-12-31"))
-            for n in (53, 54, 55, 56):
-                R[Y][n] = sum(R[p].get(n, 0) for p in ms)
-            R[Y][57] = R[Y][51] + R[Y][53]
-            R[Y][58] = _d(R[Y][57], R[Y][4])
-            for vals in items.values():
-                vals[Y] = sum(vals.get(p, 0) for p in ms)
-            years.append((Y, f"{y}, итого" if len(ms) == 12 else f"{y}, итого ({ms[-1][5:7]}–{ms[0][5:7]})"))
+                    aggregate[k] += v
+                                                                                  
+                                                                                     
+            total = calc(aggregate, tax)
+            for n in (53, 54, 55, 56, 57):
+                total[n] = sum(R[p][n] for p in ms)
+            total[58] = _d(total[57], total[4])
+            R[field] = total
+            for values in items.values():
+                values[field] = sum(values.get(p, 0) for p in ms)
+            years.append((field, label))
     LAB = [(4, "Сумма продаж до скидки ВБ (СПП), руб", "money"), (5, "ПРОДАЖА ВСЕГО (оплачено покупателем), руб", "money"),
            (6, "кол-во продаж Всего, шт", "int"), (7, "средний процент выкупа, %", "pct"),
            (8, "среднее значение логистики на ед. продаж, руб", "money"), (10, "выкупы, руб", "money"), (11, "кол-во выкупов, шт", "int"),
@@ -309,10 +328,25 @@ def compute(c, shop: int, weeks: int = 12, monthly: bool = False, ads_mode: str 
            (53, f"НАЛОГ, руб ({tax['regime']})", "money"), (54, "Налог УСН / налог на прибыль (ОСНО) / НДФЛ (ИП)", "money"), (55, "НДС к начислению", "money"),
            (56, "НДС к вычету", "money"), (57, "ПРИБЫЛЬ за минусом налога", "money"), (58, "рентабельность за минусом налога, %", "pct")]
     for n, lab, fmt in LAB:
-        rows.append({"row": n, "label": lab, "fmt": fmt, **{p: R[p].get(n, 0) for p in [*per, *(y for y, _ in years)]}})
+        rows.append({"row": n, "label": lab, "fmt": fmt, **{p: R[p].get(n, 0) if p in R else None for p in [*per, *(y for y, _ in years)]}})
     rows.append({"row": 62, "label": "РАСШИФРОВКА РАСХОДОВ (удержания, штрафы, доплаты по статьям)", "fmt": "h"})
     order = list(dict.fromkeys(n for n, _, _ in EXPENSE_ITEMS))
     for art in order + sorted(a for a in items if a not in order):                                               
         vals = items.get(art, {})
         rows.append({"row": None, "label": art, "fmt": "money", **{p: vals.get(p, 0) for p in [*per, *(y for y, _ in years)]}})
-    return {"periods": per, "years": years, "rows": rows, "tax": tax["regime"]}
+    if comparison:
+        for record in rows:
+            for p in per:
+                if p not in R:
+                    record[p] = None
+    output = {"periods": per, "years": years, "rows": rows, "tax": tax["regime"]}
+    if comparison:
+        labels = []
+        for p in per:
+            for w in sorted(WK.get(p, {}), reverse=True):
+                setting = vat.at(hist, wk_to[w], tax)
+                label = vat.description(setting)
+                if label not in labels:
+                    labels.append(label)
+        output["tax_labels"] = labels
+    return output

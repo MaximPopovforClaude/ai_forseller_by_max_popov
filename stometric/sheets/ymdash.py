@@ -92,7 +92,7 @@ ROWS = [
     ("o_boost", "Буст продаж по заказам дня, руб", "money"),
     ("drr", "ДРР (буст) от суммы заказов, %", "pct"),
     ("o_tax", "Налог по заказам, руб", "money"),
-    ("o_profit", "Прибыль по заказам с учетом % выкупа (оценка), руб", "money"),
+    ("o_profit", "Оперативная прибыль по заказам с учётом выкупа, после налога (оценка), руб", "money"),
     ("o_profit_p", "Прибыль по заказам, % от суммы с учетом выкупа", "pct"),
     ("h", "ВЫКУПЫ И ОПЕРАТИВНАЯ ПРИБЫЛЬ (по дню доставки)", "h"),
     ("b_qty", "Количество выкупов, шт", "int"),
@@ -178,6 +178,9 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
         while d <= b:
             alldays.add(d)
             d += timedelta(days=1)
+    from .ozdash import _costs, order_gap
+    gaps, missing = {}, defaultdict(set)
+    order_costs = _costs(c, shop, hi)
     cost = costs(c, shop)
     regime, rate = tax_of(c, shop, hi)
     uprice = _unit_prices(c, shop)
@@ -200,8 +203,10 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
             fin[r["order_day"]][0] += q0
             fin[r["order_day"]][1] += float(r["qty"] or 0) if r["status"] in DONE else 0
             if r["status"] in DONE:
-                fin[r["order_day"]][2] += float(r["total"])
-                fin[r["order_day"]][3] += sum(a for k, a in svc.of(r)[0].items() if k in X_KEYS)
+                fees, from_report = svc.of(r)
+                if from_report or r["comm"]:
+                    fin[r["order_day"]][2] += float(r["total"])
+                    fin[r["order_day"]][3] += sum(a for k, a in fees.items() if k in X_KEYS)
         if r["order_day"] not in alldays:
             continue
         v = Dd[r["order_day"]]
@@ -209,7 +214,19 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
         v["o_qty"] += q0
         v["o_buyer"] += float(r["buyer"]) if r["qty"] else 0
         v["o_market"] += float(r["cashback"]) + float(r["coupons"]) if r["qty"] else 0
-        v["_cost"] += q0 * cost.get(r["sku"], 0)
+        history = order_costs.history.get(r["sku"], ())
+        if q0:
+            no_cost = not history or history[0][0] > r["order_day"]
+            no_price = r["unit"] is None and r["sku"] not in uprice
+            if no_cost:
+                missing[r["order_day"]].add("себестоимость на дату заказа")
+            if no_price:
+                missing[r["order_day"]].add("цена заказа")
+            if not (no_cost or no_price):
+                v["_known_qty"] += q0
+                v["_known_sum"] += s0
+                v["_known_cost"] += q0 * order_costs.at(r["sku"], r["order_day"])
+        v["_cost"] += q0 * order_costs.at(r["sku"], r["order_day"])
         com = r["comm"] or {}
         v["o_boost"] -= float(com.get("AUCTION_PROMOTION") or 0) * r["w"] * svc.factor
         if r["status"] in CANCEL:
@@ -260,7 +277,7 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
         bought = sum(x[1] for d, x in fin.items() if lo_d <= d <= hi_d)
         share = bought / tot if tot else 1.0
                                                                                                                         
-        sv = [x for d, x in fin.items() if lo_d <= d <= hi_d and x[2]] or [x for x in fin.values() if x[2]]
+        sv = [x for d, x in fin.items() if lo_d <= d <= hi_d and x[2]] or [x for d, x in fin.items() if d < a and x[2]]
         v["_serv_rate"] = sum(x[3] for x in sv) / sum(x[2] for x in sv) if sv else 0
         v["share"] = share
         v["o_avg"] = v["o_sum"] / v["o_qty"] if v["o_qty"] else 0
@@ -279,13 +296,25 @@ def compute(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = Non
             v["f_tax"] = max(v["b_sum"] - v["r_sum"] + v["x_total"] - v["b_cost"], 0) * rate
         v["o_profit"] = v["ob_sum"] + v["o_serv"] - v["o_cost"] - v["o_tax"]
         v["o_profit_p"] = v["o_profit"] / v["ob_sum"] if v["ob_sum"] else 0
+        unavailable = []
+        if not by_order:
+            unavailable.append("данные о заказах Маркета")
+        if v["o_qty"] and not tot:
+            unavailable.append("история выкупов")
+        if v["o_qty"] and share and not sv:
+            unavailable.append("стоимость услуг Маркета")
+        reasons = {reason for day in missing if a <= day <= b for reason in missing[day]}
+        if unavailable or (v["o_qty"] and share and reasons):
+            v["o_profit"] = v["o_profit_p"] = None
+            if not per:
+                gaps[str(k)] = order_gap(v, reasons, unavailable, share, regime, rate, service_rate=v["_serv_rate"])
         v["b_avg"] = v["b_sum"] / v["b_qty"] if v["b_qty"] else 0
         v["f_profit"] = v["b_sum"] - v["r_sum"] + v["x_total"] - v["b_cost"] - v["f_tax"]
         v["f_profit_p"] = v["f_profit"] / v["b_sum"] if v["b_sum"] else 0
         v["c_share"] = v["c_qty"] / v["o_qty"] if v["o_qty"] else 0
     first = pers[0][0]
     V[first]["st_qty"], V[first]["st_cost"] = st_qty, st_cost
-    return {"keys": [p[0] for p in pers], "V": V, "tax": regime}
+    return {"keys": [p[0] for p in pers], "V": V, "tax": regime, "order_profit_gaps": gaps}
 
 
 def sheet(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = None) -> dict:
@@ -298,6 +327,7 @@ def sheet(c, shop: int, d_from: date, d_to: date, skus: list[int] | None = None)
             for i, d in enumerate(days):
                 if key.startswith("st_") and i:
                     continue
-                row[f"d{i}"] = round(r["V"][d][key], 4 if fmt == "pct" else 2)
+                value = r["V"][d][key]
+                row[f"d{i}"] = round(value, 4 if fmt == "pct" else 2) if value is not None else None
         rows.append(row)
-    return {"days": [str(d) for d in days], "rows": rows, "tax": r["tax"]}
+    return {"days": [str(d) for d in days], "rows": rows, "tax": r["tax"], "order_profit_gaps": r["order_profit_gaps"]}

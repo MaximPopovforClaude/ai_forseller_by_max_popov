@@ -1,11 +1,15 @@
 """Self-hosted application component."""
 
 import io
+import math
 import re
+import unicodedata
 import zipfile
 from datetime import date
 
 import openpyxl
+
+from .entry_coverage import AFTER_END_OF_DAY
 
 
 class EntryError(ValueError):
@@ -21,13 +25,57 @@ def _xlsx_bytes(raw: bytes, name: str) -> bytes:
         inner = [n for n in z.namelist() if n.lower().endswith(".xlsx") and not n.startswith("__MACOSX")]
         if not inner:
             raise EntryError("В архиве нет файла .xlsx")
+        if len(inner) > 1:
+            raise EntryError("В архиве несколько таблиц. Выберите один файл XLSX с нужным отчётом.")
         if z.getinfo(inner[0]).file_size > MAX_BYTES:
             raise EntryError("Файл в архиве слишком большой")
         return z.read(inner[0])
     return raw
 
 
-def parse(raw: bytes, name: str = "") -> dict:
+_HEADERS = {
+    "Раздел": ("раздел", "название раздела"),
+    "Точка входа": ("точка входа", "точки входа", "название точки входа"),
+    "Артикул ВБ": ("артикул вб", "артикул wb", "артикул wildberries", "wb артикул",
+                   "артикул товара wb", "артикул товара вб", "артикул вб wb"),
+    "Показы": ("показы", "количество показов"),
+    "Переходы в карточку": ("переходы в карточку", "переходы в карточку товара", "количество переходов в карточку"),
+    "Добавления в корзину": ("добавления в корзину", "добавили в корзину", "положили в корзину", "количество добавлений в корзину"),
+    "Заказы": ("заказы", "заказали товаров", "заказали", "количество заказов"),
+}
+_COLUMN = {name: key for key, names in _HEADERS.items() for name in names}
+
+
+def _header_key(value):
+    if not isinstance(value, str):
+        return None
+    text = unicodedata.normalize("NFKC", value).casefold()
+    text = re.sub(r"[\u200b-\u200d\ufeff\u00ad]", "", text)
+    text = " ".join(text.split()).strip(" :")
+                                                                              
+    text = re.sub(r"(?:,? +| *\()(?:шт|ед|раз|штук)\.?\)?$", "", text)
+    return _COLUMN.get(text)
+
+
+def _entry_header(ws):
+    best = {}
+    for i, row in enumerate(ws.iter_rows(values_only=True), 1):
+        keys = [_header_key(value) for value in row]
+        current = {key: j for j, key in enumerate(keys) if key}
+        if len(current) > len(best):
+            best = current
+        if current.keys() == _HEADERS.keys():
+            duplicate = [name for name in current if keys.count(name) != 1]
+            if duplicate:
+                raise EntryError("Повторяются столбцы отчёта WB — " + ", ".join(duplicate) +
+                                 ". Выгрузите один период без сравнения.")
+            return i, current
+    missing = ", ".join(name for name in _HEADERS if name not in best)
+    raise EntryError("В детализации WB не распознаны столбцы — " + missing +
+                     ". Проверьте выгрузку «Точки входа» по артикулам.")
+
+
+def parse(raw: bytes, name: str = "", *, expected_day: date | None = None) -> dict:
     if len(raw) > MAX_BYTES:
         raise EntryError("Файл больше 20 МБ")
     try:
@@ -39,46 +87,76 @@ def parse(raw: bytes, name: str = "") -> dict:
     period = None
     if "Общая информация" in wb.sheetnames:
         for row in wb["Общая информация"].iter_rows(values_only=True):
-            if row and row[0] == "Выбранный период" and row[1]:
+            if row and row[0] == "Выбранный период" and len(row) > 1 and row[1]:
                 m = re.findall(r"\d{4}-\d{2}-\d{2}", str(row[1]))
                 if len(m) == 2:
-                    period = (date.fromisoformat(m[0]), date.fromisoformat(m[1]))
+                    try:
+                        period = (date.fromisoformat(m[0]), date.fromisoformat(m[1]))
+                    except ValueError:
+                        raise EntryError("В отчёте WB указана некорректная дата") from None
+    if expected_day is not None and period != (expected_day, expected_day):
+        details = f"{period[0]:%d.%m.%Y}–{period[1]:%d.%m.%Y}" if period else "период не указан"
+        raise EntryError(f"В файле WB {details}. Выберите дневной отчёт за {expected_day:%d.%m.%Y}.")
     if not period:                                                 
         m = re.findall(r"(\d{2})[-.](\d{2})[-.](\d{4})", name)
         if len(m) >= 2:
-            period = tuple(date(int(y), int(mo), int(d)) for d, mo, y in m[-2:])
+            try:
+                period = tuple(date(int(y), int(mo), int(d)) for d, mo, y in m[-2:])
+            except ValueError:
+                raise EntryError("В названии файла указана некорректная дата") from None
     if not period:
         raise EntryError("Не нашёл период отчёта (лист «Общая информация»)")
+    if period[0] > period[1]:
+        raise EntryError("Конец периода отчёта раньше начала")
     ws = wb["Детализация по артикулам"]
-    head, rows = None, []
-    for row in ws.iter_rows(values_only=True):
-        if head is None:
-            if row and "Точка входа" in row and "Артикул ВБ" in row:
-                head = {v: i for i, v in enumerate(row) if v}
-            continue
+    header_row, head = _entry_header(ws)
+    rows = []
+    for row in ws.iter_rows(min_row=header_row + 1, values_only=True):
         g = lambda k: row[head[k]] if k in head and head[k] < len(row) else None              
         nm = g("Артикул ВБ")
         if not nm or not str(nm).strip().isdigit():
             continue
-        num = lambda k: float(g(k) or 0)              
+        def num(k):
+            try:
+                n = float(g(k) or 0)
+                if math.isfinite(n) and n >= 0:
+                    return n
+            except (TypeError, ValueError):
+                pass
+            raise EntryError(f"Некорректное значение в столбце «{k}» у артикула {nm}")
         rows.append({"section": str(g("Раздел") or "").strip(), "point": str(g("Точка входа") or "").strip(), "nm_id": int(nm),
                      "views": num("Показы"), "clicks": num("Переходы в карточку"), "carts": num("Добавления в корзину"), "orders": num("Заказы")})
-    if head is None:
-        raise EntryError("Не нашёл шапку таблицы («Раздел», «Точка входа», «Артикул ВБ»)")
     if not rows:
         raise EntryError("В отчёте нет строк по артикулам")
     return {"d_from": period[0], "d_to": period[1], "rows": rows}
 
 
-def save(c, shop: int, user_id: int, raw: bytes, name: str) -> dict:
-    p = parse(raw, name)
+def save(c, shop: int, user_id: int, raw: bytes, name: str, *, expected_day: date | None = None,
+         only_missing: bool = False, parsed: dict | None = None) -> dict:
+    p = parsed if parsed is not None else parse(raw, name, expected_day=expected_day)
     own = {r["nm_id"] for r in c.execute("SELECT nm_id FROM nomenclature WHERE account_id=%s", (shop,))}
     nms = {r["nm_id"] for r in p["rows"]}
+    if expected_day is not None and not own:
+        raise EntryError("У магазина ещё нет каталога для проверки артикулов файла.")
     if own and not (nms & own):
         raise EntryError("Артикулы отчёта не из этого магазина — проверьте, что выбран нужный магазин")
-    rep = c.execute("""INSERT INTO entry_reports(account_id,d_from,d_to,file_name,uploaded_by) VALUES (%s,%s,%s,%s,%s)
-                       ON CONFLICT (account_id,d_from,d_to) DO UPDATE SET file_name=EXCLUDED.file_name, uploaded_by=EXCLUDED.uploaded_by,
-                       uploaded_at=now() RETURNING id""", (shop, p["d_from"], p["d_to"], name[:200], user_id)).fetchone()["id"]
+    args = (shop, p["d_from"], p["d_to"], name[:200], user_id)
+    inserted = c.execute("""INSERT INTO entry_reports(account_id,d_from,d_to,file_name,uploaded_by)
+                            VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id,d_from,d_to) DO NOTHING
+                            RETURNING id""", args).fetchone()
+    if inserted:
+        rep = inserted["id"]
+    else:
+        existing = c.execute("""SELECT id FROM entry_reports WHERE account_id=%s AND d_from=%s AND d_to=%s
+                           FOR UPDATE""", args[:3]).fetchone()
+        if existing is None:
+            raise EntryError("Отчёт удалён во время загрузки. Выберите файл ещё раз.")
+        rep = existing["id"]
+        if only_missing and c.execute(f"""SELECT 1 FROM entry_reports r WHERE r.id=%s AND {AFTER_END_OF_DAY}
+                                         AND EXISTS (SELECT 1 FROM entry_rows WHERE report_id=r.id)""", (rep,)).fetchone():
+            return {"id": rep, "d_from": p["d_from"], "d_to": p["d_to"], "skipped": True}
+        c.execute("UPDATE entry_reports SET file_name=%s, uploaded_by=%s, uploaded_at=now() WHERE id=%s",
+                  (name[:200], user_id, rep))
     c.execute("DELETE FROM entry_rows WHERE report_id=%s", (rep,))
     agg: dict = {}
     for r in p["rows"]:                                                              
@@ -92,8 +170,7 @@ def save(c, shop: int, user_id: int, raw: bytes, name: str) -> dict:
     if p["d_from"] == p["d_to"]:                                                                                       
         refresh_alerts(c, shop, p["d_from"])
         notify_fresh(c, shop, p["d_from"])
-    c.commit()
-    return {"id": rep, "d_from": p["d_from"], "d_to": p["d_to"], "rows": len(agg), "articles": len(nms)}
+    return {"replaced": not inserted, "id": rep, "d_from": p["d_from"], "d_to": p["d_to"], "rows": len(agg), "articles": len(nms)}
 
 
 def _m(v, cl, k, o) -> dict:
@@ -104,6 +181,8 @@ def _m(v, cl, k, o) -> dict:
 def _periods(reps: list, mode: str, reports: list[int] | None) -> list[dict]:
     """Self-hosted application component."""
     daily = [r for r in reps if r["d_from"] == r["d_to"]]
+    if mode in ("days", "weeks") and not daily:
+        return []
     if mode == "days" and daily:
         top = daily[0]["d_to"]
         return [{"id": str(r["id"]), "d_from": r["d_from"], "d_to": r["d_to"], "n_days": 1, "ids": [r["id"]]}

@@ -1,4 +1,5 @@
 """Freeze the available local evidence alongside a keyword observation. No provider calls."""
+import json
 from datetime import timedelta
 
 KINDS = "('ad_kw_bid','ad_kw_minus','ad_kw_status')"
@@ -15,7 +16,7 @@ def restore(c, shop):
 
 def capture(c, shop, at=None, *, day=None):
                                                                                        
-                                                                                           
+                                                                                    
     if (at is None) == (day is None):
         raise ValueError("Select one observation or one historical day")
     when = "detected_at=%(at)s" if at else """detected_at >= (%(day)s::timestamp AT TIME ZONE 'Europe/Moscow')
@@ -66,7 +67,7 @@ def capture(c, shop, at=None, *, day=None):
         'candidate', ev.kind='ad_kw_bid' OR (ev.kind='ad_kw_minus' AND ev.new='true'::jsonb)
              OR (ev.kind='ad_kw_status' AND ev.old<>'null'::jsonb AND ev.new='"excluded"'::jsonb),
         'history',%(history)s::boolean,'month',(date_trunc('month',ev.day)-interval '1 month')::date,
-        'frequency',q.frequency,'start',ev.day-7,'end',ev.day-1,'days',s.days,'views',s.views,
+        'frequency',coalesce(q.frequency,j.frequency),'frequency_source',CASE WHEN q.frequency IS NULL AND j.frequency IS NOT NULL THEN 'Джем WB' ELSE 'Wildbox' END,'start',ev.day-7,'end',ev.day-1,'days',s.days,'views',s.views,
         'clicks',s.clicks,'orders',s.orders,'spend',s.spend,
         'profit',CASE WHEN s.days=7 THEN round(s.orders*(e.unit_margin*e.buyout-e.unit_logistics)-s.spend,2) END))
     FROM ev JOIN accounts a ON a.id=%(shop)s JOIN stats s USING(ad,nm_id,query,day)
@@ -74,24 +75,67 @@ def capture(c, shop, at=None, *, day=None):
     LEFT JOIN query_months q ON q.workspace_id=a.workspace_id AND q.query=ev.query
        AND q.month=(date_trunc('month',ev.day)-interval '1 month')::date
        AND (%(history)s::boolean OR q.fetched_at<=ev.detected_at)
+    LEFT JOIN LATERAL (
+        SELECT (item->>'frequency')::numeric frequency FROM jam_cache jc
+        CROSS JOIN LATERAL jsonb_array_elements(jc.items) item
+        WHERE jc.account_id=a.id AND jc.nm_id=ev.nm_id AND q.frequency IS NULL AND jc.state='done'
+          AND jc.date_from=(date_trunc('month',ev.day)-interval '1 month')::date
+          AND jc.date_to=date_trunc('month',ev.day)::date-1 AND item->>'text'=ev.query
+          AND jsonb_typeof(item->'frequency')='number' AND (%(history)s::boolean OR jc.fetched_at<=ev.detected_at)
+        LIMIT 1
+    ) j ON true
     WHERE c.id=ev.id AND NOT(c.new_value ? 'metrics')""",
     {"shop":shop, "at":at, "history":at is None, "day":day, "next_day":day+timedelta(days=1) if day else None}).rowcount
 
 
-def board_fields(row):
+def later_frequencies(c, shop, events):
+    """Read later monthly reports without rewriting the evidence saved on the event."""
+    wanted = set()
+    for event in events:
+        data = event.get("new_value")
+        if not isinstance(data,dict) or not data.get("query"):
+            continue
+        m = data.get("metrics") or {}
+        if m.get("month") and m.get("frequency") is None:
+            wanted.add((event["nm_id"], data["query"], m["month"]))
+    if not wanted:
+        return {}
+    keys = [{"nm":nm,"phrase":phrase,"month":month} for nm,phrase,month in wanted]
+    result = c.execute("""WITH wanted AS MATERIALIZED (
+          SELECT * FROM jsonb_to_recordset(%s::jsonb) AS w(nm bigint,phrase text,month date)
+        ), products AS (SELECT DISTINCT nm,month FROM wanted),
+        jam AS MATERIALIZED (
+          SELECT p.nm,p.month,item->>'text' AS phrase,(item->>'frequency')::numeric AS frequency
+          FROM products p JOIN jam_cache j ON j.nm_id=p.nm AND j.account_id=%s AND j.state='done'
+            AND j.date_from=p.month AND j.date_to=(p.month+interval '1 month')::date-1
+          CROSS JOIN LATERAL jsonb_array_elements(j.items) item WHERE jsonb_typeof(item->'frequency')='number'
+        )
+        SELECT w.nm,w.phrase,w.month,coalesce(q.frequency,j.frequency) AS frequency,
+               CASE WHEN q.frequency IS NOT NULL THEN 'Wildbox' ELSE 'Джем WB' END AS source
+        FROM wanted w JOIN accounts a ON a.id=%s
+        LEFT JOIN query_months q ON q.workspace_id=a.workspace_id AND q.query=w.phrase AND q.month=w.month
+        LEFT JOIN jam j ON j.nm=w.nm AND j.phrase=w.phrase AND j.month=w.month
+        WHERE q.frequency IS NOT NULL OR j.frequency IS NOT NULL""",
+        (json.dumps(keys,ensure_ascii=False),shop,shop))
+    return {(r["nm"],r["phrase"],str(r["month"])):r for r in result}
+
+
+def board_fields(row, later=None):
     if row["kind"] not in ("ad_kw_bid","ad_kw_status","ad_kw_minus"):
         return {}
     m = (row["new_value"] or {}).get("metrics")
     if not m:
         return {"note":"Показатели ключа пока не подготовлены."}
+    more = (later or {}).get((row.get("nm_id"),row["new_value"].get("query"),m["month"]))
+    if more:
+        m = {**m, "frequency":more["frequency"], "frequency_source":more["source"]}
     def fmt(key):
         value = m.get(key)
         return "—" if value is None else f"{value:,.0f}".replace(",", " ")
-    note = (f"Частотность фразы Wildbox за {m['month'][:7]} · {fmt('frequency')}. "
+    note = (f"Частотность фразы {m.get('frequency_source') or 'Wildbox'} за {m['month'][:7]} · {fmt('frequency')}. "
             f"{m['start']} — {m['end']} · данные за {m['days']} из 7 дней. "
             f"Показы {fmt('views')} · клики {fmt('clicks')} · заказы {fmt('orders')} · расход {fmt('spend')} ₽. "
-            f"Оценка прибыли до налога, если заказы пришлись на этот артикул · {fmt('profit')} ₽. "
-            "Учтены выкуп, себестоимость, комиссия, логистика и расход ключа. Фактический состав связанных покупок по ключу неизвестен.")
-    if m['history']:
-        note += " Восстановлено из истории."
+            f"оценка прибыли: {fmt('profit')}" + (" ₽." if m.get("profit") is not None else "."))
+    if more:
+        note += " Частотность уточнена по сохранённому отчёту за месяц."
     return {"keyword":{k:m[k] for k in ("candidate","frequency","views")}, "note":note}

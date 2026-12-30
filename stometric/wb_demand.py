@@ -48,7 +48,7 @@ def finish(row, start, end, days):
             'conv_order': conv_orders / cart if cart else None}
 
 
-def summary(c, shop, start, end, nms=None):
+def summary(c, shop, start, end, nms=None, *, quantities_only=False):
     start, end, days = window(start, end)
     if not days or nms == []:
         return {}
@@ -56,6 +56,19 @@ def summary(c, shop, start, end, nms=None):
     fields = ','.join(f"CASE WHEN jsonb_typeof(data->'{key}')='number' THEN (data->>'{key}')::numeric END {alias}"
                       for key, alias in [('f_orders','z'),('f_orders_sum','s'),('f_open','o'),('f_cart','k')])
     valid = "z>=0 AND z<'Infinity'::numeric"
+    if quantities_only:
+                                                                               
+        rows = c.execute(f"""SELECT nm_id, sum(z) FILTER(WHERE {valid}) orders,
+               sum(z*z) FILTER(WHERE {valid}) squares, count(*) FILTER(WHERE {valid}) covered_days
+        FROM (
+            WITH q AS MATERIALIZED (
+                SELECT nm_id, data->'f_orders' AS amount FROM agg_nm_day
+                WHERE account_id=%s AND day BETWEEN %s AND %s
+                  AND (%s::bigint[] IS NULL OR nm_id=ANY(%s::bigint[]))
+            )
+            SELECT nm_id, CASE WHEN jsonb_typeof(amount)='number' THEN amount::numeric END z FROM q
+        ) AS amounts GROUP BY nm_id""", (shop, start, end, nms, nms))
+        return {r['nm_id']: finish(r, start, end, days) for r in rows}
     conversion = valid + " AND o>=0 AND o<'Infinity'::numeric AND k>=0 AND k<'Infinity'::numeric"
     money = valid + " AND s>=0 AND s<'Infinity'::numeric"
     rows = c.execute(f"""SELECT nm_id,
@@ -120,4 +133,31 @@ def daily(c, shop, start, end, nms=None):
         value = number(r['orders'])
         if value is not None:
             out.setdefault(r['nm_id'],{})[r['day'].isoformat()] = value
+                                                                             
+                                                      
+    from .sheets.funnel_orders import day_receipts
+    receipts = day_receipts(c,shop,start,end)
+    selected = set(nms) if nms is not None else set(out)
+    complete_days = []
+    for receipt in receipts:
+        day = str(receipt['row_date'])
+        counts = receipt['orders']
+        if counts is None:
+            for values in out.values():
+                values.pop(day,None)
+            continue
+        complete_days.append(day)
+        for key,pair in counts.items():
+            nm=int(key)
+            if nms is None or nm in selected:
+                out.setdefault(nm,{})[day]=pair[0]
+                selected.add(nm)
+                                                                             
+        for nm,values in out.items():
+            if day in values and str(nm) not in counts:
+                values[day]=0
+    for nm in selected:
+        values=out.setdefault(nm,{})
+        for day in complete_days:
+            values.setdefault(day,0)
     return out

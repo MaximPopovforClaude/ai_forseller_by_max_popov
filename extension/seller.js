@@ -69,6 +69,8 @@
     return null;
   }
   const AUTH_HELP = "откройте «Аналитика» → «Портрет покупателя» → «Точки входа» в этом кабинете WB, дождитесь загрузки и нажмите «Скачать сейчас». Если WB просит войти, войдите заново";
+  const failedDays = new Map();
+  let defaultChecked = 0;
   let AUTH = {}, revision = "", supplier = "", running = false;
   function checkSupplier() {
     if (supplierKey() !== supplier) throw new Error("выбран другой кабинет WB. Дождитесь его загрузки и нажмите «Скачать сейчас» заново");
@@ -110,11 +112,20 @@
     }
   }
 
-  async function oneDay(day) {
-    const id = crypto.randomUUID();
-    const params = { nmsIDs: [], tagIds: [], endDate: day, orderBy: { mode: "desc", field: "addToCart" }, startDate: day,
-                     brandNames: [], subjectIDs: [], vendorCodes: [] };
-    await j("заказ отчёта", BASE + "/download", { method: "POST", body: JSON.stringify({ id, params, reportType: TYPE, userReportName: "seller-analytics " + day }) });
+  class DayError extends Error {}
+  // Only resume a WB job when the cabinet is identifiable. Keep the report ID, never session data.
+  async function oneDay(day, reorder) {
+    const key = supplier === "default" ? null : "entry_pending:" + supplier + ":" + day;
+    const pending = key && (await chrome.storage.local.get(key))[key];
+    const issuedDay = pending && new Date(pending.at + 3 * 3600000).toISOString().slice(0, 10);
+    let id = !reorder && pending && issuedDay > day && Date.now() - pending.at < 86400000 && pending.id;
+    if (!id) {
+      id = crypto.randomUUID();
+      const params = { nmsIDs: [], tagIds: [], endDate: day, orderBy: { mode: "desc", field: "addToCart" }, startDate: day,
+                       brandNames: [], subjectIDs: [], vendorCodes: [] };
+      await j("заказ отчёта", BASE + "/download", { method: "POST", body: JSON.stringify({ id, params, reportType: TYPE, userReportName: "seller-analytics " + day }) });
+      if (key) await chrome.storage.local.set({[key]: {id, at: Date.now()}});
+    }
     let complete = false;
     const deadline = Date.now() + 180000;
     for (let i = 0; i < 60 && Date.now() < deadline; i++) {
@@ -123,10 +134,13 @@
       const l = await j("ожидание отчёта", BASE + "/downloads?report_types=" + TYPE);
       const it = findById(l, id);
       const st = it ? String(it.status || it.state || "") : "";
-      if (/SUCC|DONE|READY|COMPLET/i.test(st)) { complete = true; break; }
-      if (/FAIL|ERR|CANCEL/i.test(st)) throw new Error("WB не смог собрать отчёт. Повторите позже");
+      if (/FAIL|ERR|CANCEL/i.test(st)) {
+        if (key) await chrome.storage.local.remove(key);
+        throw new DayError("WB не смог собрать дневной отчёт");
+      }
+      if (/^(SUCCESS(FUL(LY)?)?|SUCCEEDED|DONE|READY|COMPLETED?|FINISHED)$/i.test(st)) { complete = true; break; }
     }
-    if (!complete) throw new Error("WB не подготовил отчёт за отведённое время. Повторите скачивание позже");
+    if (!complete) throw new DayError("WB не подготовил отчёт за отведённое время. Повторите скачивание позже");
     const t = await j("ключ скачивания", TOKENS, { method: "POST", body: JSON.stringify({ id: "json-rpc_" + Date.now(), method: "generateToken", params: { team: "content-analytics" }, jsonrpc: "2.0" }) });
     const tok = t && !t.error && findToken(t);
     if (!tok) throw new Error("WB не выдал ключ скачивания отчёта. Проверьте доступ к аналитике в кабинете WB");
@@ -135,11 +149,15 @@
     // Background fetch avoids page CORS; destination and redirects are restricted there.
     const r = await send({type: "fetch_bin", url: DL + id, downloadToken: tok});
     note("скачивание", {status: r.status, ok: !!r.ok});
-    if (r.ok) return r.b64;
+    if (r.ok) return {b64: r.b64, key};
+    if (r.status === 404 || r.status === 410) {
+      if (key) await chrome.storage.local.remove(key);
+      throw new DayError("Срок хранения файла в WB истёк");
+    }
     throw new Error(`скачивание файла: ${r.status ? "WB вернул HTTP " + r.status : "нет связи с WB"}. Повторите позже`);
   }
 
-  async function collect() {
+  async function collect(selected) {
     const k = supplier;
     const store = await chrome.storage.local.get(["token", "entry_auto", "entry_map", "entry_last"]);
     if (!store.token) {
@@ -147,7 +165,7 @@
       return;
     }
     if (store.entry_auto === false && !manualRequested) return;
-    const last = (store.entry_last || {})[k] || 0;
+    const last = k === "default" ? defaultChecked : (store.entry_last || {})[k] || 0;
     if (!manualRequested && Date.now() - last < EVERY_MIN * 60000) return;
     checkSupplier();
     const context = await preflight({type: "seller_context", supplier});
@@ -158,68 +176,90 @@
     checkSupplier();
     if (!have.ok) { toast((have.data && have.data.detail) || "нет связи с seller-analytics", true); return; }
     if (!have.data?.days || typeof have.data.days !== "object") throw new Error("seller-analytics не вернул список загруженных дней. Повторите позже.");
-    const shop = k === "default" ? null : map[k];
-    const got = new Set(shop ? (have.data.days[shop] || []) : []);
-    const todo = [];
-    // Server dates use Moscow time, matching analytics rather than the browser timezone.
+    let shop = k === "default" ? null : map[k];
     const expected = have.data.expected_days || Array.from({ length: BACK_DAYS }, (_, i) =>
       new Date(Date.now() + 3 * 3600000 - (i + 1) * 86400000).toISOString().slice(0, 10));
-    for (const day of expected.slice(0, shop ? BACK_DAYS : 1)) {
-      if (!got.has(day)) todo.push(day);
-    }
-    if (!todo.length) { await markLast(k); if (manualRequested) toast(`точки входа загружены за ${expected[expected.length - 1]} — ${expected[0]} (магазин ${shop}); готовность ИИ-разбора проверяется отдельно`); return; }
-    if (!(await loadAuth())) {
-      toast(AUTH_HELP, true);
-      return;
-    }
-    let ok = 0;
-    for (const day of todo.slice(0, PER_RUN)) {
+    const missing = id => expected.filter(day => !(have.data.days[id] || []).includes(day));
+    const attemptTime = day => failedDays.get(k + ":" + day) || 0;
+    const todo = selected ? [...selected] : missing(shop).sort((a, b) => attemptTime(a) - attemptTime(b));
+    let confirmedShop = null;
+    if (!todo.length) { await markLast(k); if (manualRequested) toast(`Все дневные отчёты за ${expected[expected.length - 1]} — ${expected[0]} загружены`); return; }
+    if (!(await loadAuth())) { toast(AUTH_HELP, true); return; }
+
+    let ok = 0, skipped = 0;
+    const errors = [];
+    const limit = selected ? todo.length : PER_RUN;
+    for (let index = 0; index < todo.length && index < limit; index++) {
+      const day = todo[index];
       try {
-        toast(`скачиваю «Точки входа» за ${day}…`);
-        const b64 = await oneDay(day);
+        toast(`Загружаю «Точки входа» за ${day} (${index + 1} из ${Math.min(todo.length, limit)})…`);
+        const {b64, key} = await oneDay(day, !!selected);
         checkSupplier();
-        const r = await send({ type: "upload", path: `/api/plugin/entry/0?name=${encodeURIComponent("entry_" + day + ".xlsx")}`, b64 });
-        if (!r.ok) throw new Error((r.data && r.data.detail) || `HTTP ${r.status}`);
+        const path = `/api/plugin/entry/0?name=entry_${day}.xlsx&expected_day=${day}&only_missing=${!selected}` +
+          (confirmedShop ? `&expected_shop=${confirmedShop}` : "");
+        const r = await send({type: "upload", path, b64});
+        if (!r.ok) {
+          const message = (r.data && r.data.detail) || `HTTP ${r.status}`;
+          if (r.status !== 400) throw new Error(message);
+          if (key) await chrome.storage.local.remove(key);
+          throw new DayError(message);
+        }
+        if (key) await chrome.storage.local.remove(key);
+        if (!selected && !shop) {
+          const covered = new Set(have.data.days[r.data.shop_id] || []);
+          todo.splice(index + 1, todo.length, ...todo.slice(index + 1).filter(d => !covered.has(d)));
+        }
+        confirmedShop = r.data.shop_id;
+        failedDays.delete(k + ":" + day);
+        shop = r.data.shop_id;
         if (k !== "default") {
           const current = (await chrome.storage.local.get("entry_map")).entry_map || {};
-          await chrome.storage.local.set({ entry_map: {...current, [k]: r.data.shop_id} });
+          await chrome.storage.local.set({ entry_map: {...current, [k]: shop} });
         }
-        ok++;
-        toast(`«Точки входа» за ${day} → ${r.data.shop} (${r.data.rows} строк)`);
+        if (r.data.skipped) skipped++; else ok++;
+        toast(`${day} · ${r.data.shop} · ${r.data.skipped ? "уже загружен" : r.data.rows + " строк"}`);
       } catch (e) {
-        toast(`точки входа за ${day}: ${e.message}`, true);
-        return;
+        errors.push(`${day} — ${e.message}`);
+        if (!(e instanceof DayError)) break;
+        failedDays.set(k + ":" + day, Date.now());
       }
-      await sleep(5000);
+      if (index + 1 < Math.min(todo.length, limit)) await sleep(5000);
     }
-    if (ok) await markLast(k);
-    if (ok) toast(`«Точки входа»: загружено дней — ${ok}${todo.length > PER_RUN ? `, остальные докачаю позже` : ""}`);
+    if (!selected && !errors.length && todo.length <= limit) await markLast(k);
+    const summary = [`«Точки входа»: загружено дней — ${ok}`];
+    if (skipped) summary.push(`уже были в магазине — ${skipped}`);
+    if (errors.length) summary.push(errors.join(". "));
+    const remaining = todo.length - ok - skipped - errors.length;
+    if (remaining > 0) summary.push(`осталось дней — ${remaining}`);
+    toast(summary.join(". "), !!errors.length);
   }
 
   async function markLast(k) {
+    if (k === "default") { defaultChecked = Date.now(); return; }
     const current = (await chrome.storage.local.get("entry_last")).entry_last || {};
     await chrome.storage.local.set({entry_last: {...current, [k]: Date.now()}});
   }
-  async function run(force) {
+  async function run(force, selected = null) {
     if (running) return;
     running = true; diag.length = 0;
     manualRequested = force; notice = null;
     supplier = supplierKey();
     try {
       if (force) toast(checking);
-      if (!force && typeof navigator !== "undefined" && navigator.locks?.request) {
+      if (typeof navigator !== "undefined" && navigator.locks?.request) {
         await navigator.locks.request("seller-analytics-entry-" + supplier, {ifAvailable:true}, async lock => {
-          if (lock) await collect();
+          if (lock) await collect(selected);
+          else if (force) toast("Этот кабинет уже загружает отчёты в другой вкладке. Повторите после завершения.", true);
         });
       } else {
-        await collect();
+        await collect(selected);
       }
     }
     catch (e) { toast(e.message || "Не удалось скачать отчёты. Повторите позже", true); }
     finally {
       try {
         if (diag.length) await send({type: "api", path: "/api/plugin/trace", method: "POST",
-          body: {page: "diag:entry v0.2.10", items: diag.splice(0)}});
+          body: {page: "diag:entry v0.2.13", items: diag.splice(0)}});
       } catch { /* diagnostics must not prevent the next manual attempt */ }
       running = false; AUTH = {}; revision = "";
     }
@@ -229,6 +269,27 @@
     if (m.type === "entry_auto_tick") {
       void run(false);
       reply({ok: true});
+      return;
+    }
+    if (m.type === "entry_reorder") {
+      if (running) { reply({bad: true, text: "В этом кабинете уже идёт загрузка. Дождитесь её завершения и нажмите перезаказ ещё раз."}); return; }
+      const today = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+      const valid = day => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+        Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
+      if (!Array.isArray(m.ranges) || !m.ranges.length || m.ranges.some(range => !Array.isArray(range) ||
+          range.length !== 2 || !range.every(valid) || range[0] > range[1] || range[1] > today)) {
+        reply({bad: true, text: "Выберите даты от начала до конца периода, не позднее сегодняшнего дня по Москве."});
+        return;
+      }
+      const unique = new Set();
+      for (const [from, to] of m.ranges) {
+        for (let time = Date.parse(from); time <= Date.parse(to); time += 86400000) {
+          unique.add(new Date(time).toISOString().slice(0, 10));
+        }
+      }
+      const days = [...unique].sort();
+      void run(true, days);
+      reply({ok: true, running, ...notice});
       return;
     }
     if (m.type !== "entry_now" && m.type !== "entry_status") return;

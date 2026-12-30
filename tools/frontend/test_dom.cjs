@@ -1,7 +1,7 @@
 // Minimal DOM host for the real installed React DOM reconciler. No mocked React
 // hooks/reconciliation, network, browser session or production API is involved.
 class TestNode {
-  constructor(type, name, owner) {this.nodeType=type; this.nodeName=name; this.tagName=name; this.ownerDocument=owner; this.childNodes=[]; this.parentNode=null; this.attributes={}; this.style={}; this.namespaceURI='http://www.w3.org/1999/xhtml';}
+  constructor(type, name, owner) {this.nodeType=type; this.nodeName=name; this.tagName=name; this.ownerDocument=owner; this.childNodes=[]; this.parentNode=null; this.attributes={}; this.style={setProperty(key,value){this[key]=String(value)}}; this.namespaceURI='http://www.w3.org/1999/xhtml';}
   appendChild(n) {if(n.parentNode)n.parentNode.removeChild(n); this.childNodes.push(n); n.parentNode=this; return n;}
   insertBefore(n,b) {if(n.parentNode)n.parentNode.removeChild(n); const i=this.childNodes.indexOf(b); if(i<0)throw Error('NotFoundError');this.childNodes.splice(i,0,n);n.parentNode=this;return n;}
   removeChild(n) {const i=this.childNodes.indexOf(n);if(i<0)throw Error('NotFoundError');this.childNodes.splice(i,1);n.parentNode=null;return n;}

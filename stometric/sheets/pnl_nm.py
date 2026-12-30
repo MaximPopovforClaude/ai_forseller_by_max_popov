@@ -31,12 +31,8 @@ def _monday(d: date) -> date:
 
 
 def _tax_at(hist: list[dict], day: str) -> dict:
-    """Настройка СНО на дату; раньше первой записи — первая (её обычно вносят задним числом)."""
-    cur = None
-    for t in hist:                                                  
-        if t["valid_from"].isoformat() <= day:
-            cur = t
-    return cur or (hist[0] if hist else NONE_TAX)
+    from .. import vat
+    return vat.at(hist, day)
 
 
 def compute(c, shop: int, d_from: date, d_to: date, nm_ids: list[int] | None = None) -> dict:

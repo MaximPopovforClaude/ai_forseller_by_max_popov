@@ -1,3 +1,4 @@
+import { BriefImport } from "./BriefImport";
 import { useEffect, useRef, useState } from "react";
 import { http } from "./api";
 
@@ -20,6 +21,7 @@ export function ProductVideo({url,shop,canEdit,ai,nm,sources}:{url:string;shop:n
   const [pending,setPending] = useState<"project"|"estimate"|"action"|null>(null);
   const [quote,setQuote] = useState<{key:string;credits:number}|null>(null);
   const gate = useRef(false), live = useRef(true), serial = useRef(0);
+  const [chosenStep,setStep]=useState<number|null>(null);
   const [notice,setNotice] = useState("");
   async function load(sync=false) {
     const id = ++serial.current;
@@ -30,7 +32,7 @@ export function ProductVideo({url,shop,canEdit,ai,nm,sources}:{url:string;shop:n
       if (sync || r.state==="running" || s?.state==="running" || r.state==="preparing" || s?.state==="preparing") {
         setBrief(r.brief || ""); setScenes(r.scenes || []);
         setTotal(r.total_seconds || ((r.scenes?.length??0)>0?(r.cover_seconds||5)+r.scenes!.reduce((n,x)=>n+x.seconds,0):25));
-        setModel(r.model || "kling3_0"); setSeconds(r.cover_seconds || 5); setSource("");
+        setModel(r.model || "kling3_0"); setSeconds(r.cover_seconds || 5); setSource(!nm && sources.length===1 ? String(sources[0].id) : "");
         if (r.target && r.target>1 && (r.state==="preparing" || r.state==="quoted" || r.state==="error")) setTarget(r.target);
       }
     } catch(e) {
@@ -102,6 +104,7 @@ export function ProductVideo({url,shop,canEdit,ai,nm,sources}:{url:string;shop:n
     ["ТЗ на обложку",!!s.brief],["Видеообложка",s.clips.includes(0)],["Цели и воронка",!!s.funnel?.length],
     ["ТЗ по сценам",!!s.scenes?.length],["Основное видео",!!s.main],["Итоговый ролик",s.final]
   ];
+  const step = chosenStep ?? Math.max(0, stages.map(([,done])=>done).lastIndexOf(true));
   const activeIndex=stages.findIndex(([,done])=>!done);
   const stepLabel=(i:number,done:boolean)=>done?"Готово":i!==activeIndex?"Ожидает":
     s.state==="error"?"Остановлено":s.state==="running" || s.state==="preparing"?"В работе":"Ожидает";
@@ -110,7 +113,10 @@ export function ProductVideo({url,shop,canEdit,ai,nm,sources}:{url:string;shop:n
   const pickSource=()=>run(async()=>{await http.put(url+"/source",{revision:s.revision,file:Number(source)||null}); setQuote(null); await load(true);});
   return <section className="acc-box product-video">
     <h3>Видео для карточки</h3>
-    <ol className="video-steps">{stages.map(([name,done],i)=><li key={name}>{name} <small>{stepLabel(i,done)}</small></li>)}</ol>
+    <ol className="video-steps rnp-bar">{stages.map(([name,done],i)=><li key={name}><button aria-pressed={step===i} className={step===i?"on":""}
+      onClick={()=>setStep(i)}>{name} <small>{stepLabel(i,done)}</small></button></li>)}</ol>
+    {!stages[step][1] && <p className="hint">{stages[step][0]} · {stepLabel(step,false)}</p>}
+    {step===0 && !s.brief && <p>Загрузите ТЗ обложки или выберите «Подготовить ТЗ» ниже.</p>}
     {notice && <p role="status">{notice}</p>}
     {err && <p className="err" role="alert">{err.message} {err.retry==="estimate"
       ? allowed && target>1 && s.connected && <button disabled={locked || dirty} onClick={estimate}>Повторить расчёт</button>
@@ -131,24 +137,23 @@ export function ProductVideo({url,shop,canEdit,ai,nm,sources}:{url:string;shop:n
       <label>Длительность обложки <select value={seconds} onChange={e=>{clearEstimate();setSeconds(Number(e.target.value));}}>
         {[3,4,5].map(n=><option key={n} value={n}>{n} с</option>)}</select></label>
     </fieldset>}
-    {setupChanged && <p>При запуске с новыми параметрами потребуется заново подготовить клипы и сценарий. Смена длительности обновит также ТЗ обложки.</p>}
+    {setupChanged && <p>При запуске с новыми параметрами потребуется заново подготовить клипы и сценарий. При смене длительности сервис пересоберёт автоматически подготовленное ТЗ.</p>}
     {allowed && <fieldset disabled={locked || dirty}><legend>Загрузить своё ТЗ</legend>
-      {(["cover","main"] as const).map(kind=><label key={kind}>{kind==="cover"?"Видеообложка":"Основная часть видео"} (.txt)
-        <input type="file" accept=".txt,text/plain" onChange={e=>{
-          const file=e.target.files?.[0];e.target.value="";if(!file)return;
-          void run(async()=>{if(file.size>25000)throw new Error("ТЗ должно содержать до 5000 знаков");
-            await http.put(url+"/brief_file",{revision:s.revision,kind,text:await file.text(),cover_seconds:seconds});await load(true);});
-        }}/></label>)}
+      {(["cover","full"] as const).map(kind=><BriefImport key={kind} project={url.replace(/\/video$/,"")} label={kind==="cover"?"Видеообложка":"Полное видео"}
+        disabled={locked||dirty} limit={5000} fail={e=>setErr({message:e.message,retry:"project"})} save={async text=>{
+          await http.put(url+"/brief_file",{revision:s.revision,kind,text,cover_seconds:seconds});await load(true);
+          setTarget(kind==="cover"?2:4);setStep(kind==="cover"?0:3);setNotice("ТЗ сохранено");
+        }}/>)}
     </fieldset>}
-    {s.script_notes && <details><summary>Загруженное ТЗ основной части</summary><p style={{whiteSpace:"pre-wrap"}}>{s.script_notes}</p></details>}
-    {s.analysis && <p><b>Что на обложке</b><br/>{s.analysis}</p>}
-    {s.brief && <label className="video-draft">ТЗ на оживление
+    {step===3 && s.script_notes && <details><summary>Загруженное ТЗ основной части</summary><p style={{whiteSpace:"pre-wrap"}}>{s.script_notes}</p></details>}
+    {step===0 && s.analysis && <p><b>Что на обложке</b><br/>{s.analysis}</p>}
+    {step===0 && s.brief && <label className="video-draft">ТЗ на оживление
       <textarea value={brief} rows={5} readOnly={!allowed || locked} onChange={e=>setBrief(e.target.value)}/></label>}
-    {s.clips.includes(0) && <Clip url={url} slot="0" title="Видеообложка" rev={s.revision}/>}
-    {s.clips.includes(0) && <div>{saveClip("cover")} {allowed && !s.scenes?.length &&
+    {step===1 && s.clips.includes(0) && <Clip url={url} slot="0" title="Видеообложка" rev={s.revision}/>}
+    {step===1 && s.clips.includes(0) && <div>{saveClip("cover")} {allowed && !s.scenes?.length &&
       <button disabled={locked || dirty} onClick={()=>projectStep("/script")}>Подготовить только ТЗ полного видео</button>}</div>}
-    {!!s.funnel?.length && <details open><summary>Цели и воронка основной части</summary><ol>{s.funnel.map((g,i)=><li key={i}>{g}</li>)}</ol></details>}
-    {scenes.length>0 && <div><h4>ТЗ основной части · {seconds+scenes.reduce((n,x)=>n+x.seconds,0)} с вместе с обложкой</h4>
+    {step===2 && !!s.funnel?.length && <details open><summary>Цели и воронка основной части</summary><ol>{s.funnel.map((g,i)=><li key={i}>{g}</li>)}</ol></details>}
+    {step===3 && scenes.length>0 && <div><h4>ТЗ основной части · {seconds+scenes.reduce((n,x)=>n+x.seconds,0)} с вместе с обложкой</h4>
       {scenes.map((sc,i)=>{
         const begin=seconds+scenes.slice(0,i).reduce((n,x)=>n+x.seconds,0);
         return <details key={i}><summary>Сцена {i+1} · {begin}–{begin+sc.seconds} с · {sc.goal}</summary>
@@ -184,9 +189,9 @@ export function ProductVideo({url,shop,canEdit,ai,nm,sources}:{url:string;shop:n
     {canEdit && !ai && <p>Подготовка видео доступна при подключённом ИИ магазина.</p>}
     {canEdit && s.clips.length===6 && (!s.main || !s.final) &&
       <button disabled={locked || dirty} onClick={()=>projectStep("/assemble")}>Собрать готовые сцены</button>}
-    {s.main && <><Clip url={url} slot="main" title="Основное видео" rev={s.revision}/>{saveClip("main")}</>}
-    {s.final && saveClip("final")}
-    {s.final && <Clip url={url} slot="final" title="Готовое видео" rev={s.revision}/>}
+    {step===4 && s.main && <><Clip url={url} slot="main" title="Основное видео" rev={s.revision}/>{saveClip("main")}</>}
+    {step===5 && s.final && saveClip("final")}
+    {step===5 && s.final && <Clip url={url} slot="final" title="Готовое видео" rev={s.revision}/>}
   </section>;
 }
 function Clip({url,slot,title,rev}:{url:string;slot:string;title:string;rev:number}) {

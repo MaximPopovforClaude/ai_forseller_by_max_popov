@@ -1,8 +1,14 @@
-"""Воронка по артикулам по дням (просмотры карточки, корзины, заказы, выкупы) — WB отдаёт только последнюю неделю,
-поэтому забираем каждый раз всю неделю по всем nmId и копим (по 20 артикулов за запрос, лимит 3/мин)."""
+"""Воронка WB: недельная история по артикулам и полные дневные отчёты за год."""
 
 from ..config import today_msk
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+import gzip
+import json
+import math
+import re
+from zoneinfo import ZoneInfo
+
+from .. import config
 
 from . import raw
 
@@ -56,48 +62,173 @@ def run(ctx) -> dict:
     return {"nm": stop - start, "of": len(nms), "day_rows": n, "full": bool(full), "cursor": cur}
 
 
-BACKFILL_PER_RUN = 45                                                                                               
+DAY_PATH = "/api/analytics/v3/sales-funnel/products"
+PAGE_SIZE = 1000
+MAX_DAY_REQUESTS = 15
+MAX_ARCHIVED_DAYS = 96
+MSK = ZoneInfo("Europe/Moscow")
+
+
+def _body(day, offset):
+    return {"selectedPeriod": {"start": str(day), "end": str(day)}, "nmIds": [],
+            "skipDeletedNm": False, "limit": PAGE_SIZE, "offset": offset}
+
+
+def _products(response, day):
+    data = response.get("data") if isinstance(response, dict) else None
+    products = data.get("products") if isinstance(data, dict) and not response.get("error") else None
+    if not isinstance(products, list) or len(products) > PAGE_SIZE:
+        raise ValueError("WB не вернул страницу дневной воронки")
+    orders = {}
+    for item in products:
+        nm = item["product"]["nmId"]
+        values = item["statistic"]["selected"]
+        count, amount = values["orderCount"], values["orderSum"]
+        if (type(nm) is not int or nm <= 0 or str(nm) in orders
+                or values.get("period") != {"start": str(day), "end": str(day)}
+                or type(count) is not int or count < 0
+                or type(amount) not in (float, int) or not math.isfinite(amount) or amount < 0
+                or (count == 0 and amount != 0)):
+            raise ValueError("WB вернул несогласованные данные дневной воронки")
+        orders[str(nm)] = [count, amount]
+    return products, orders
+
+
+def _archive_paths(ctx, days):
+    if not days:
+        return {}
+    rows = ctx.c.execute("""SELECT DISTINCT ON (params->'body'->'selectedPeriod'->>'start')
+                       params->'body'->'selectedPeriod'->>'start' AS day, archive
+                  FROM api_log WHERE account_id=%s AND method=%s AND status=200 AND error IS NULL
+                    AND archive IS NOT NULL AND params->'body'->>'offset'='0'
+                    AND params->'body'->'selectedPeriod'->>'start'=ANY(%s)
+                  ORDER BY params->'body'->'selectedPeriod'->>'start', started_at DESC, id DESC""",
+                         (ctx.acc["id"], "POST analytics" + DAY_PATH, [str(d) for d in days]))
+    return {str(r["day"]): r["archive"] for r in rows}
+
+
+def _archived(ctx, path, day, today):
+                                                                                  
+    prefix = f"data/raw/{ctx.acc['name']}/analytics_api_analytics_v3_sales_funnel_products/"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", ctx.acc["name"]) or not path or not path.startswith(prefix):
+        return None
+    filename = path[len(prefix):]
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]{6}_[0-9]{6}\.json\.gz", filename):
+        return None
+    try:
+        with gzip.open(config.RAW_ARCHIVE / ctx.acc["name"] / "analytics_api_analytics_v3_sales_funnel_products" / filename) as f:
+            record = json.load(f)
+        request = record["request"]
+        stamp = datetime.fromisoformat(record["fetched_at"])
+        if (request["method"] != "POST" or request["path"] != DAY_PATH or request["body"] != _body(day, 0)
+                or not stamp.tzinfo or (day != today and stamp.astimezone(MSK).date() <= day)):
+            return None
+        products, orders = _products(record["response"], day)
+        if len(products) < PAGE_SIZE:
+            return stamp, products, orders
+    except (OSError, EOFError, ValueError, KeyError, TypeError):
+        pass                                                                             
+    return None
+
+
+def _save_report(ctx, day, stamp, orders):
+    raw.put(ctx, "funnel_day_orders", str(day), day, {"as_of": stamp.isoformat(), "orders": orders})
+
+
+def _save_products(ctx, day, products):
+                                                                                                 
+    ids = [f"{p['product']['nmId']}|{day}" for p in products]
+    seen = {r["row_key"]: r["data"] for r in ctx.c.execute(
+        "SELECT row_key,data FROM raw_rows WHERE account_id=%s AND source='funnel_day' AND row_key=ANY(%s)",
+        (ctx.acc["id"], ids))}
+    for key, p in zip(ids, products):
+        pr = p["product"]
+        old = seen.get(key, {})
+        rating = {k: old[k] if old.get(k) is not None else pr.get(k) for k in ("productRating", "feedbackRating")}
+        record = {"nmId": pr["nmId"], **rating, "stocks": pr.get("stocks"), **p["statistic"]["selected"]}
+        if record != old:
+            raw.put(ctx, "funnel_day", key, day, record)
 
 
 def run_days(ctx) -> dict:
-    """Воронка по дням за год (sales-funnel/products: отчёт за один день = период start=end; до 365 дней назад, 1000 карточек
-    за запрос). Даёт переходы в карточку, корзины, заказы, отложенные, рейтинг по отзывам, долю локальных заказов, время
-    доставки — то, чего нет в /history (там только неделя). Догрузка — назад от вчера, по дню; дальше — последние 7 дней."""
-    st = ctx.state("funnel_days")
     today = today_msk()
-    tail_at = st.get("tail_at")
-    if st.get("backfilled"):
-        full, tail_at = ctx.tail("funnel_days")                                                                              
-        days = [today - timedelta(days=i) for i in range(0, 8 if full else 2)]
-    else:
-        start = date.fromisoformat(st["done_back_to"]) - timedelta(days=1) if st.get("done_back_to") else today
-        days = [start - timedelta(days=i) for i in range((start - (today - timedelta(days=ctx.depth(364)))).days + 1)][:BACKFILL_PER_RUN]
-    n = 0
-    for d in days:
-        offset = 0
-        while True:
-            body = {"selectedPeriod": {"start": d.isoformat(), "end": d.isoformat()}, "nmIds": [], "skipDeletedNm": False,
-                    "limit": 1000, "offset": offset}
-            data = ctx.wb.call("analytics", "/api/analytics/v3/sales-funnel/products", "POST", body=body, max_wait=60) or {}
-            prods = (data.get("data") or {}).get("products") or []
-                                                                                                                              
-                                                                                                      
-            seen = {r["row_key"]: r["data"] for r in ctx.c.execute(
-                "SELECT row_key, data FROM raw_rows WHERE account_id=%s AND source='funnel_day' AND row_date=%s", (ctx.acc["id"], d))}
-            for p in prods:
-                s = (p.get("statistic") or {}).get("selected") or {}
-                pr = p.get("product") or {}
-                key = f"{pr.get('nmId')}|{d}"
-                old = seen.get(key) or {}
-                rating = {k: old[k] if old.get(k) is not None else pr.get(k) for k in ("productRating", "feedbackRating")}
-                raw.put(ctx, "funnel_day", key, d, {"nmId": pr.get("nmId"), **rating, "stocks": pr.get("stocks"), **s})
-            ctx.c.commit()
-            n += len(prods)
-            if len(prods) < 1000:
+    now = datetime.now(timezone.utc)
+    oldest = today - timedelta(days=ctx.depth(364))
+    dates = [today - timedelta(days=i) for i in range((today - oldest).days + 1)]
+    times = {r["row_date"]: datetime.fromisoformat(r["stamp"]) for r in ctx.c.execute(
+        """SELECT row_date,data->>'as_of' AS stamp FROM raw_rows WHERE account_id=%s
+           AND source='funnel_day_orders' AND row_date BETWEEN %s AND %s AND data ? 'as_of'""",
+        (ctx.acc["id"], oldest, today))}
+    missing = {d for d in dates if d not in times or (d < today and times[d].astimezone(MSK).date() <= d)}
+    state = ctx.state("funnel_days")
+                                                                                           
+    partial = {d: page for d, page in state.get("pages", {}).items()
+               if date.fromisoformat(d) >= today - timedelta(days=364)
+               and (d == str(today) or page["started_on"] > d)}
+    cursor = {"coverage_version": 1, "backfilled": False, "pages": partial}
+
+                                                                                  
+                                                                                       
+    archive = _archive_paths(ctx, missing)
+    restored = misses = archived_products = 0
+    for day in sorted(missing, reverse=True):
+        if str(day) in partial or str(day) not in archive:
+            continue
+        saved = _archived(ctx, archive[str(day)], day, today)
+        if not saved:
+            misses += 1
+            if misses == 4:
                 break
-            offset += 1000
-        if not st.get("backfilled"):
-            ctx.save_state("funnel_days", {"done_back_to": d.isoformat()})
-    done = st.get("backfilled") or not days or days[-1] <= today - timedelta(days=ctx.depth(364))
-    return {"day_rows": n, "days": len(days),
-            "cursor": {"backfilled": True, "tail_at": tail_at} if done else {"done_back_to": days[-1].isoformat()}}
+            continue
+        stamp, products, orders = saved
+        _save_products(ctx, day, products)
+        _save_report(ctx, day, stamp, orders)
+        ctx.c.commit()
+        times[day] = stamp
+        missing.remove(day)
+        restored += 1
+        archived_products += len(products)
+        if restored == MAX_ARCHIVED_DAYS or archived_products >= 10000:
+            break
+
+    recent = [d for d in [*dates[1:2], dates[0], *dates[2:8]] if d in missing or
+              now - times[d] >= timedelta(minutes=118 if (today - d).days <= 1 else 355)]
+    unfinished = [d for d in dates if str(d) in partial]
+                                                                                
+    days = dict.fromkeys([d for d in dates[1:2] if d in missing] + unfinished + recent + sorted(missing, reverse=True))
+    requests = completed = rows = 0
+    for day in days:
+        if requests >= MAX_DAY_REQUESTS:
+            break
+        key = str(day)
+        orders = partial.get(key, {}).get("orders", {})
+        if day not in times:
+                                                                                                
+            ctx.c.execute("""INSERT INTO raw_rows(account_id,source,row_key,row_date,data)
+                             VALUES (%s,'funnel_day_orders',%s,%s,'{}')
+                             ON CONFLICT DO NOTHING""", (ctx.acc["id"], key, day))
+            ctx.c.commit()
+        while requests < MAX_DAY_REQUESTS:
+            requests += 1
+            response = ctx.wb.call("analytics", DAY_PATH, "POST", body=_body(day, len(orders)), max_wait=60)
+            products, page = _products(response, day)
+            if orders.keys() & page.keys():
+                partial.pop(key, None)
+                ctx.save_state("funnel_days", cursor, ok=False)
+                raise ValueError("Состав страниц воронки WB изменился во время загрузки")
+            _save_products(ctx, day, products)
+            rows += len(products)
+            orders.update(page)
+            if len(products) < PAGE_SIZE:
+                _save_report(ctx, day, now, orders)
+                partial.pop(key, None)
+                missing.discard(day)
+                completed += 1
+            else:
+                partial[key] = {"orders": orders, "started_on": str(today)}
+            ctx.save_state("funnel_days", cursor, ok=False)
+            if len(products) < PAGE_SIZE:
+                break
+    cursor["backfilled"] = not missing and not any(d in partial for d in map(str, dates))
+    return {"day_rows": rows, "days": completed, "archived_days": restored,
+            "days_missing": len(missing), "cursor": cursor}

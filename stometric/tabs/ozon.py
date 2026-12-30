@@ -104,11 +104,13 @@ def dash(c, shop, f):
     """3#Дашборд — показатели по дням: заказы и прибыль по заказам (оценка), выкупы и оперативная прибыль по начислениям Ozon,
     отмены и возвраты, расходы Ozon, остатки. Колонки — дни выбранного периода (по умолчанию 30 дней до вчера)."""
     from ..sheets import ozdash
-    y = min(f["date_to"], today_msk() - timedelta(days=1))
+    last = today_msk() if f.get("total_order_profit") else today_msk() - timedelta(days=1)
+    y = min(f["date_to"], last)
     res = ozdash.compute(c, shop, max(f["date_from"], y - timedelta(days=89)), y, _skus(f))
     cols = [{"field": "label", "title": f"ПОКАЗАТЕЛИ (СНО: {res['tax']})", "type": "label"}]
     cols += [{"field": f"d{i}", "title": f"{d[8:10]}.{d[5:7]}", "type": "rowfmt"} for i, d in enumerate(res["days"])]
-    return {"columns": cols, "rows": res["rows"], "layout": "sheet", "note": res["note"]}
+    return {"columns": cols, "order_profit_gaps": res.get("order_profit_gaps", {}),
+            "rows": res["rows"], "layout": "sheet", "note": res["note"]}
 
 
 def svod(c, shop, f):
@@ -248,7 +250,16 @@ def cost_tab(c, shop, f):
             {"field": "cost", "title": "Себестоимость, ₽ (двойной клик — изменить)", "type": "edit_money"},
             {"field": "valid_from", "title": "Действует с", "type": "date"}, {"field": "note", "title": "Источник", "type": "text"},
             {"field": "group_name", "title": "Склейка (двойной клик — изменить)", "type": "edit_text"}]
-    return {"columns": cols, "rows": rows, "editable": "cost"}
+    result = {"columns": cols, "rows": rows, "editable": "cost"}
+    receipt = c.execute("""SELECT l.details FROM audit_log l JOIN accounts a ON a.workspace_id=l.workspace_id
+                           WHERE a.id=%s AND l.action='cost/import_wb' AND l.details->>'shop'=a.id::text
+                           ORDER BY l.id DESC LIMIT 1""", (shop,)).fetchone()
+    if receipt:
+        counts = receipt["details"]
+        result["note"] = (f"Перенос себестоимости из WB. Заполнено товаров: {counts['updated']}. "
+                          f"Уже имели себестоимость: {counts['existing']}. Без совпадения: {counts['unmatched']}. "
+                          f"Неоднозначных совпадений: {counts['ambiguous']}. Без себестоимости в WB: {counts['no_source_cost']}.")
+    return result
 
 
 def products(c, shop, f):
@@ -445,10 +456,13 @@ OZ_HOME_ROWS = [("Заказы, ₽ (аналитика Ozon)", "ordered_sum", "
 def home(c, shop, f):
     """Главная магазина Ozon: ключевые цифры за сегодня, вчера и позавчера (расчёт Version2 «По дням»). Сегодня — неполный день;
     продажи и прибыль Ozon дописывает по начислениям с задержкой."""
-    from ..sheets import ozv2
+    from ..sheets import ozdash, ozv2
     t = today_msk()
     per = [("today", t, t), ("y", t - timedelta(days=1), t - timedelta(days=1)), ("y2", t - timedelta(days=2), t - timedelta(days=2))]
-    r = ozv2.compute(c, shop, "day", per[2][1], t, _grp_skus(c, shop, f) or None, per=per)
+    skus = _grp_skus(c, shop, f)
+    r = ozv2.compute(c, shop, "day", per[2][1], t, skus, per=per)
+    orders = ozdash.compute(c, shop, per[2][1], t, skus)
+    profit = next(row for row in orders["rows"] if row["key"] == "o_profit")
     V = {}
     for (k, _, _), v in zip(per, r["cols"]):
         ads = float(v.get("ad.spent") or 0) + float(v.get("ozz.spent") or 0)
@@ -458,9 +472,11 @@ def home(c, shop, f):
     rows = [{"label": lab, "fmt": fmt, "C": V["today"][k] if k in order_prices.KEYS else V["today"][k] or 0,
              "D": V["y"][k] if k in order_prices.KEYS else V["y"][k] or 0,
              "F": V["y2"][k] if k in order_prices.KEYS else V["y2"][k] or 0} for lab, k, fmt in OZ_HOME_ROWS]
+    rows.append({"label": "Оперативная прибыль по заказам с учётом выкупа, после налога (оценка), ₽",
+                 "fmt": "money", "C": profit["d0"], "D": profit["d1"], "F": profit["d2"]})
     fmtd = lambda d: d.strftime("%d.%m")              
     cols = [{"field": "label", "title": "Ключевые показатели Ozon", "type": "label"},
             {"field": "C", "title": f"Сегодня {fmtd(t)} (неполный)", "type": "rowfmt"},
             {"field": "D", "title": f"Вчера {fmtd(t - timedelta(days=1))}", "type": "rowfmt"},
             {"field": "F", "title": f"Позавчера {fmtd(t - timedelta(days=2))}", "type": "rowfmt"}]
-    return {"columns": cols, "rows": rows, "layout": "sheet", "home": True, "ozon": True, "hint": "Расчёт — как в Version2 «По дням». Продажи и прибыль дополняются по начислениям с задержкой. " + order_prices.NOTE}
+    return {"columns": cols, "rows": rows, "layout": "sheet", "home": True, "ozon": True, "hint": "Расчёт — как в Version2 «По дням». Прибыль по заказам — оценка 3#Дашборда по отправлениям и выкупу за 15–60 дней до даты заказа. Продажи и фактическая прибыль дополняются по начислениям с задержкой. " + order_prices.NOTE}

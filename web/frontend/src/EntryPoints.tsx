@@ -1,3 +1,4 @@
+import { DaySpark } from "./DaySpark";
 import { useEntryActions } from "./EntryActions";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import ReactECharts from "echarts-for-react";
@@ -5,6 +6,8 @@ import { http } from "./api";
 import { EntryViews, type View } from "./EntryViews";
 import { partialValue, PARTIAL_NOTE } from "./entryCompleteness";
 import { changeCell, declineThreshold, growthThreshold, singleToZero } from "./entryGrowth";
+
+const SVG_CHART = { renderer: "svg" as const };
 
 /** Точки входа WB (отчёт из ЛК — загружает пользователь): откуда приходят в карточки и как меняется каждая точка входа по периодам. */
 type M = { partial?: string[]; views: number | null; clicks: number | null; carts: number | null; orders: number | null; ctr: number | null; conv_cart: number | null; conv_order: number | null; share?: number | null };
@@ -17,7 +20,7 @@ type Data = { reports: Rep[]; periods: Per[]; points: Pt[]; total?: Record<strin
   can_edit: boolean; has_daily?: boolean; ad_note?: string; ads?: Record<string, Partial<Record<AdKey, M>> & { unknown_payment?: boolean }> };
 
 const METRICS: [keyof M, string, "n" | "p"][] = [
-  ["clicks", "Переходы в карточку", "n"], ["views", "Показы", "n"], ["ctr", "CTR", "p"], ["carts", "Добавления в корзину", "n"],
+  ["views", "Показы", "n"], ["clicks", "Переходы в карточку", "n"], ["ctr", "CTR", "p"], ["carts", "Добавления в корзину", "n"],
   ["conv_cart", "Конверсия в корзину", "p"], ["orders", "Заказы", "n"], ["conv_order", "Конверсия в заказ", "p"], ["share", "Доля переходов", "p"],
 ];
 const nf = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 });
@@ -67,7 +70,31 @@ export function EntryPoints({ shop, nm, staff = "", hideChg = false, enablePin =
     <span className="hint">К предыдущему периоду. При нулевом прошлом значении, пропуске или падении 1 → 0 подсветки нет. Другие падения до нуля учитываются.</span>
   </div>;
   if (view !== "detail") return <div className="entry">{tabs}{growthSettings}<EntryViews shop={shop} nm={nm} staff={staff} view={view} pinPoints={enablePin && pinPoints} growth={growth} decline={decline} gradient={gradient} /></div>;
-  return <div className="entry">{tabs}{growthSettings}<EntryDetail shop={shop} nm={nm} staff={staff} hideChg={hideChg} pinPoints={enablePin && pinPoints} growth={growth} decline={decline} gradient={gradient} /></div>;
+  return <div className="entry">{tabs}{growthSettings}<EntryDetail key={shop} shop={shop} nm={nm} staff={staff} hideChg={hideChg} pinPoints={enablePin && pinPoints} growth={growth} decline={decline} gradient={gradient} /></div>;
+}
+
+type DashboardHistory = { days: string[]; series: Record<string, (number | null)[]> };
+const dashboardMetrics = [
+  ["orders", "Заказы", "шт.", "#4155df"], ["buyouts", "Выкупы", "шт.", "#d97706"],
+  ["price_before_spp", "Цена до СПП", "₽", "#287da6"], ["price_spp", "Цена с СПП", "₽", "#9062df"], ["ads", "Рекламный бюджет", "₽", "#dc2626"],
+  ["profit", "Расчётная прибыль", "₽", "#16a34a"], ["krrr", "КЭМ", "%", "#0891b2"],
+];
+function DashboardGraphs({ url }: { url: string }) {
+  const [history, setHistory] = useState<DashboardHistory | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    http.get<DashboardHistory>(url).then(r => { if (live) setHistory(r); })
+      .catch(e => { if (live) setError(e.message); });
+    return () => { live = false; };
+  }, [url]);
+  if (!history) return <div className="hint" role="status">{error || "Загрузка графиков…"}</div>;
+  return <section className="entry-dashboard-charts" aria-label="Графики дашбордов">
+    <small className="hint">{dd(history.days[0])} – {dd(history.days[history.days.length-1])}</small>
+    {dashboardMetrics.map(([key, label, unit, color]) => <div key={key}><span>{label}, {unit}</span>
+      <DaySpark label={label} unit={unit} dates={history.days} vals={history.series[key] ?? history.days.map(() => null)} color={color}
+        kind={key === "krrr" || key === "price_spp" || key === "price_before_spp" ? "line" : "bar"} w={225} h={34} /></div>)}
+  </section>;
 }
 
 function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false, growth = null, decline = null, gradient = false }: { shop: number; nm: string; staff?: string; hideChg?: boolean; pinPoints?: boolean; growth?: number | null; decline?: number | null; gradient?: boolean }) {
@@ -77,11 +104,17 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
   const [pick, setPick] = useState<number[]>([]);         // режим «отчёты»: выбранные для сравнения
   const [split, setSplit] = useState<{ ad: boolean; org: boolean }>(() => { try { return JSON.parse(localStorage.getItem("entry_split") || ""); } catch { return { ad: false, org: false }; } });
   const setSp = (x: { ad: boolean; org: boolean }) => { setSplit(x); try { localStorage.setItem("entry_split", JSON.stringify(x)); } catch { /* */ } };
-  const [metrics, setMetrics] = useState<(keyof M)[]>(["clicks"]);     // до 5 показателей рядом
+  const [chosen, setMetrics] = useState<(keyof M)[]>(["views"]);
+  const metrics = METRICS.map(([key]) => key).filter(key => chosen.includes(key));     // до 5 показателей рядом
   const [perDay, setPerDay] = useState(true);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
+  const [uploadError, setUploadError] = useState("");
+  const [uploadRevision, setUploadRevision] = useState(0);
+  const [replaceDay, setReplaceDay] = useState("");
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const replaceFile = useRef<HTMLInputElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const nms = nm.replace(/\s+/g, "");
   const q = new URLSearchParams({ mode, ...(staff ? { staff } : {}), ...(nms ? { nm_ids: nms } : {}), ...(mode === "reports" && pick.length ? { reports: pick.join(",") } : {}) });
@@ -93,22 +126,23 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
     return http.get<Data>(`/api/shops/${shop}/entry_points?${q}`).then(v => { if (seq === request.current) setLoaded({ key: context, data: v }); })
       .catch(e => { if (seq === request.current) setErr(e.message); });
   };
-  useEffect(() => { setLoaded(null); setErr(""); load(); return () => { ++request.current; }; }, [shop, nms, staff, mode, pick.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setLoaded(null); setErr(""); load(); return () => { ++request.current; }; }, [shop, nms, staff, mode, pick.join(","), uploadRevision]);   // eslint-disable-line react-hooks/exhaustive-deps
   const setM = (m: Mode) => { setMode(m); try { localStorage.setItem("entry_mode", m); } catch { /* */ } };
-  const upload = async (list: File[]) => {
-    setErr(""); setMsg("");
+  const upload = async (list: File[], day = "") => {
+    if (!list.length || (day && !confirm(`Применить файл «${list[0].name}» за ${dd(day)}.${day.slice(0, 4)}? Он заменит все строки этого дня в выбранном магазине.`))) return;
+    setUploadError(""); setErr(""); setMsg("");
+    setBusy(true);
     for (const f of list) {
-      setBusy(true);
       try {
-        const r = await fetch(`/api/shops/${shop}/entry_points?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f, credentials: "same-origin",
+        const r = await fetch(`/api/shops/${shop}/entry_points?name=${encodeURIComponent(f.name)}${day ? `&expected_day=${day}` : ""}`, { method: "POST", body: f, credentials: "same-origin",
           headers: { "Content-Type": "application/octet-stream" } });
         const j = await r.json();
         if (!r.ok) throw new Error(j.detail || r.statusText);
-        setMsg(`Загружено: ${dd(j.d_from)}–${dd(j.d_to)}, ${j.articles} артикулов`);
-      } catch (e) { setErr(`${f.name}: ${(e as Error).message}`); }
-      setBusy(false);
+        setMsg(`${j.replaced ? "Отчёт заменён" : "Отчёт загружен"} за ${dd(j.d_from)}${j.d_to === j.d_from ? "" : "–" + dd(j.d_to)} · строк: ${j.rows} · артикулов: ${j.articles}`);
+      } catch (e) { setUploadError(previous => [previous, `${f.name}: ${(e as Error).message}`].filter(Boolean).join(" · ")); }
     }
-    load();
+    setBusy(false);
+    setUploadRevision(x => x + 1);
   };
   const kindOf = (k: keyof M) => METRICS.find((m) => m[0] === k)?.[2] || "n";
   const titleOf = (k: keyof M) => k === "clicks" && split.ad ? "Переходы / клики рекламы" : METRICS.find((m) => m[0] === k)?.[1] || k;
@@ -132,6 +166,10 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
     return { t: `${ch >= 0 ? "+" : "−"}${Math.abs(ch * 100).toFixed(0)} %`, good: ch >= 0 };
   };
   const per = d?.periods || [];
+  const [showDashboard, setShowDashboard] = useState(false);
+  const end = per.reduce((last, p) => p.d_to > last ? p.d_to : last, "");
+  const dashQuery = new URLSearchParams({ ...(end ? { date_to: end } : {}), ...(staff ? {staff} : {}), ...(nms ? {nm_ids: nms} : {}) });
+  const dashUrl = `/api/shops/${shop}/entry_points/dashboard_charts?${dashQuery}`;
   const actions = useEntryActions(shop, nms, per);
   const chart = useMemo(() => {
     if (!d || mode !== "days" || per.length < 2) return null;
@@ -164,6 +202,10 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
         {d?.can_edit && <>
           <input ref={file} type="file" accept=".xlsx,.zip" multiple hidden onChange={(e) => { upload(Array.from(e.target.files || [])); e.target.value = ""; }} />
           <button disabled={busy} onClick={() => file.current?.click()}>{busy ? "Загружаю…" : "⬆ Загрузить отчёт из ЛК WB"}</button>
+          <button disabled={busy} aria-expanded={replaceOpen} onClick={() => setReplaceOpen(!replaceOpen)}>Заменить отчёт за день</button>
+          {replaceOpen && <label>День отчёта <input type="date" value={replaceDay} onChange={e => setReplaceDay(e.target.value)} /></label>}
+          {replaceOpen && <button disabled={busy || !replaceDay} onClick={() => replaceFile.current?.click()}>Выбрать исправленный файл</button>}
+          <input ref={replaceFile} type="file" accept=".xlsx,.zip" hidden onChange={e => { upload(Array.from(e.target.files || []), replaceDay); e.target.value = ""; }} />
         </>}
         <span className="hint">Столбцы:</span>
         {([["days", "По дням (30)"], ["weeks", "Неделя к неделе"], ["reports", "Загруженные отчёты"]] as [Mode, string][]).map(([m, t]) =>
@@ -177,6 +219,16 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
           <input type="checkbox" checked={perDay} onChange={(e) => setPerDay(e.target.checked)} /> в день</label>}
         {msg && <span className="ok">{msg}</span>}
       </div>
+      {d && d.reports.length > 0 && <details className="acc-box"><summary>Управление загруженными отчётами ({d.reports.length})</summary>
+        {mode === "reports" && <div className="hint">Отметьте отчёты, которые сравнить (до 30); без отметок — 8 последних.
+          {pick.length > 0 && <button className="link" onClick={() => setPick([])}>сбросить выбор</button>}</div>}
+        {d.reports.map((r) => <div key={r.id} className="acc-row"><span>
+          {mode === "reports" && <input type="checkbox" checked={pick.includes(r.id)} onChange={(e) => setPick((xs) => e.target.checked ? [...xs, r.id].slice(-30) : xs.filter((x) => x !== r.id))} />}
+          {dd(r.d_from)}–{dd(r.d_to)}</span>
+          <span className="hint">{r.file_name} · {r.who || ""} · {new Date(r.uploaded_at).toLocaleString("ru-RU")}</span>
+          {d.can_edit && <button className="link" onClick={() => { if (confirm(`Удалить отчёт за ${r.d_from}–${r.d_to}? Будет удалён только этот файл со строками за указанный период.`)) http.del(`/api/shops/${shop}/entry_points/${r.id}`).then(() => setUploadRevision(x => x + 1)).catch(e => setErr(e.message)); }}>Удалить отчёт</button>}
+        </div>)}</details>}
+      {uploadError && <div className="err" role="alert">{uploadError}</div>}
       {err && <div className="err">{err}</div>}
       <div className="hint">Отчёта нет в API WB. Скачайте в ЛК WB: «Аналитика» → «Портрет покупателя» → «Точки входа» → период → «Скачать», и загрузите сюда
         (xlsx или zip), либо поставьте плагин Chrome — он качает отчёт сам за каждый день. Каждый период — отдельный столбец, повтор того же периода заменяет прошлый. CTR и конверсии считаем из штук (в файле WB они округлены).</div>
@@ -185,14 +237,17 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
       {mode === "weeks" && per.length > 0 && <div className="hint">Окна по 7 дней от последнего загруженного дня; «в день» — среднее по дням, за которые есть отчёт.</div>}
       {chart && <button className="btn" aria-expanded={showChart} onClick={() => { setShowChart(!showChart); try { localStorage.setItem("entry_chart", showChart ? "0" : "1"); } catch { /* no storage */ } }}>
         {showChart ? "Скрыть график" : "Показать график"}</button>}
+      <div><button className="btn" aria-expanded={showDashboard} onClick={() => setShowDashboard(!showDashboard)}>
+        {showDashboard ? "Скрыть графики дашбордов" : "Показать графики дашбордов"}</button></div>
+      {showDashboard && d && <DashboardGraphs key={dashUrl} url={dashUrl} />}
       {actions.controls}
       {actions.dialog}
-      {chart && showChart && <div className="acc-box"><ReactECharts option={chart} style={{ height: 300 }} notMerge /></div>}
+      {chart && showChart && <div className="acc-box"><ReactECharts opts={SVG_CHART} option={chart} style={{ height: 300 }} notMerge /></div>}
       {per.length > 0 && <div className="rnp-wrap">
         <table className={"rnp-t entry-t entry-detail-table" + (pinPoints ? " entry-pin" : "")}>
           <thead>{actions.enabled && <tr className="entry-actions-row"><th /><th className="entry-point-cell">Действия по артикулу</th>
             {per.map((p, i) => <th key={p.id} className="entry-period-start" colSpan={metrics.length * (i + 1 < per.length && !hideChg ? 2 : 1)}>
-              {actions.cell(p.d_from)}</th>)}</tr>}
+              {actions.cell(p.d_from,d?.points.some(point=>point.cells[p.id]) ? d.total?.[p.id]?.orders : null)}</th>)}</tr>}
             <tr><th rowSpan={2}>Раздел</th><th className="entry-point-cell" rowSpan={2}>Точка входа</th>
             {per.map((p, i) => <th key={p.id} colSpan={metrics.length * (i + 1 < per.length && !hideChg ? 2 : 1)} className="rnp-month entry-period-start">
               {dd(p.d_from)}–{dd(p.d_to)} <span className="hint">{days(p)} дн.</span></th>)}</tr>
@@ -218,15 +273,7 @@ function EntryDetail({ shop, nm, staff = "", hideChg = false, pinPoints = false,
           </tbody>
         </table>
       </div>}
-      {d && d.reports.length > 0 && <details className="acc-box"><summary>Загруженные отчёты ({d.reports.length})</summary>
-        {mode === "reports" && <div className="hint">Отметьте отчёты, которые сравнить (до 30); без отметок — 8 последних.
-          {pick.length > 0 && <button className="link" onClick={() => setPick([])}>сбросить выбор</button>}</div>}
-        {d.reports.map((r) => <div key={r.id} className="acc-row"><span>
-          {mode === "reports" && <input type="checkbox" checked={pick.includes(r.id)} onChange={(e) => setPick((xs) => e.target.checked ? [...xs, r.id].slice(-30) : xs.filter((x) => x !== r.id))} />}
-          {dd(r.d_from)}–{dd(r.d_to)}</span>
-          <span className="hint">{r.file_name} · {r.who || ""} · {new Date(r.uploaded_at).toLocaleString("ru-RU")}</span>
-          {d.can_edit && <button className="link" onClick={() => { if (confirm("Удалить этот отчёт из сервиса?")) http.del(`/api/shops/${shop}/entry_points/${r.id}`).then(load); }}>удалить</button>}
-        </div>)}</details>}
+
     </div>
   );
 }

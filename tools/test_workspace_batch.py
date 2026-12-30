@@ -38,6 +38,34 @@ class Math(unittest.TestCase):
         self.assertEqual(r['price_spp'],[None,80,None]); self.assertEqual(r['ads'],[0,500,None])
         self.assertEqual(r['profit'][1],rnp._vals(row,.8,tax)['profit']); self.assertLess(r['profit'][1],0)
 
+    def test_dashboard_uses_order_weighted_prices_and_rnp_profit(self):
+        rows = [dict(nm_id=1,day=DAY,orders=1,orders_sum=100,orders_sum_spp=90,buyouts=1,f_orders=2,ads_upd=10),
+                dict(nm_id=2,day=DAY,orders=3,orders_sum=60,orders_sum_spp=30,buyouts=2,f_orders=3,ads_upd=15)]
+        tax = {"rate":0, "regime":"Другая СНО", "vat":0, "vat_wb":0}
+        days = [DAY-timedelta(days=1),DAY,DAY+timedelta(days=1)]
+        def series():
+            return charts.entry_series(rows, days, (DAY,DAY), {1:1,2:.5}, 1, tax, days[-1])["series"]
+        result = series()
+        self.assertEqual(result["orders"], [None,5,None])
+        self.assertEqual(result["price_before_spp"], [None,40,None])
+        self.assertEqual(result["price_spp"], [None,30,None])
+        for key, expected in (("buyouts",3),("ads",25),("profit",105),("krrr",105/130)):
+            self.assertEqual(result[key], [None,expected,None])
+        rows[1].update(orders_sum_spp=None, f_orders=None)
+        self.assertIsNone(series()["orders"][1])
+        self.assertIsNone(series()["price_spp"][1])
+        self.assertEqual(series()["price_before_spp"][1],40)
+        rows[1].update(orders_sum_spp=30, orders_sum=None)
+        self.assertIsNone(series()["price_before_spp"][1])
+        self.assertEqual(series()["price_spp"][1],30)
+
+    def test_buyout_graph_carries_real_week_boundaries(self):
+        from stometric.agg import real_week
+        periods = [("2026-11-02","2026-11-08",10,2),("2026-11-09","2026-11-15",4,1)]
+        facts = [dict(nm_id=1,date_from=a,date_to=b,deliveries=d,returns=r) for a,b,d,r in periods]
+        with patch.object(real_week,"cached",return_value=facts):
+            self.assertEqual(rnp._bp_weeks(None,7,{1},DAY), {1:[("2026-11-02/2026-11-08",.8)]})
+
     def test_charts_permission_before_reads_and_pending_without_rebuild(self):
         c=Mock(); u={'id':99}
         with patch.object(api_manager.auth,'shop_role',return_value=None), patch.object(charts,'get') as get:
@@ -91,6 +119,25 @@ class Sql(unittest.TestCase):
             self.c.execute("UPDATE agg_state SET covered_to='2026-11-10'")
             r=xyz.orders(self.c,7,date(2026,11,1),DAY,[1]); self.assertIsNone(r[1]['xyz'])
             self.assertEqual(r[1]['xyz_status'],'Неполная история')
+    def test_projected_abc_and_quantity_only_xyz_match_full_aggregate(self):
+        from stometric.agg import nm_day
+        from stometric import wb_demand
+        self.c.raw("""UPDATE agg_state SET covered_from='2026-07-01', covered_to='2026-11-13' WHERE account_id=7;
+          UPDATE agg_nm_day SET data=data || jsonb_build_object('nm_id',nm_id,'day',day,'year_month',202611,
+            'profit',round(100.13/nm_id,2),'margin',-1.11,'for_pay',0) WHERE account_id=7;
+          UPDATE agg_nm_day SET data=data || '{"f_orders":"4"}'::jsonb WHERE nm_id=2 AND day='2026-11-07';""")
+        with patch.object(basic, 'today_msk', return_value=DAY), patch.object(xyz, 'today_msk', return_value=DAY), \
+                patch('stometric.materialize.ensure_cost_ready'), patch('stometric.exclusions.excluded', return_value={4}):
+            actual = basic.abc(self.c,7,{'date_to':DAY})
+            original = nm_day.cached
+            full = wb_demand.summary
+            with patch.object(nm_day, 'cached', side_effect=lambda *a, **kw: original(*a)), \
+                    patch.object(wb_demand, 'summary', side_effect=lambda *a, **kw: full(*a)):
+                expected = basic.abc(self.c,7,{'date_to':DAY})
+            self.assertEqual(actual, expected)
+            self.assertEqual({row['nm_id'] for row in actual['rows']}, {1, 2})
+            self.assertIsNone(next(row for row in actual['rows'] if row['nm_id']==2)['xyz_202611'])
+
     def test_monthly_abc_keeps_letters_and_adds_xyz(self):
         rows=[{'nm_id':i,'year_month':202611,'profit':v,'margin':v,'for_pay':v,'buyouts':1} for i,v in [(1,70),(2,20),(3,10)]]
         with patch('stometric.agg.nm_day.cached',return_value=rows), patch.object(basic,'today_msk',return_value=DAY), patch.object(xyz,'today_msk',return_value=DAY):

@@ -39,7 +39,7 @@ function load(file){if(modules.has(file))return modules.get(file).exports;
  new Function('require','module','exports',code)(name=>{
   if(name==='react')return React;if(name==='react/jsx-runtime')return require(path.join(deps,name));
   if(name==='./EntryActions')return {useEntryActions:()=>({enabled:false,controls:null,dialog:null})};if(name==='./api')return {http};if(name==='echarts-for-react')return {__esModule:true,default:()=>h('div',{'data-test-chart':'true'})};
-  if(['./EntryViews','./entryGrowth','./entryCompleteness'].includes(name))return load(name.slice(2));throw Error(name);
+  if(['./EntryViews','./entryGrowth','./entryCompleteness'].includes(name))return load(name.slice(2));if(name==='./DaySpark')return load('DaySpark');throw Error(name);
  },mod,mod.exports);return mod.exports;
 }
 const box=document.body.appendChild(document.createElement('main')),root=createRoot(box),warnings=[];

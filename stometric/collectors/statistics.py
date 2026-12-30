@@ -4,6 +4,8 @@
 Каждый запуск дополнительно отступает на OVERLAP_DAYS назад: изменения задним числом (отмены, возвраты) не теряются.
 """
 
+from ..config import today_msk
+
 import json
 from datetime import datetime, timedelta
 
@@ -24,9 +26,23 @@ def _pull(ctx, name, path, upsert) -> dict:
         frm = (datetime.fromisoformat(last) - timedelta(days=OVERLAP_DAYS)).isoformat(timespec="seconds")
     else:
         frm = FIRST_FROM
+    run_day = today_msk()
+    window = {}
+    if name == 'orders':
+        window = st.get('orders_window') or {}
+        if window:
+            frm = window['next']
+        else:
+            if last and not st.get('has_daily_coverage'):
+                                                                               
+                                                                                
+                frm = min(frm, (run_day-timedelta(days=30)).isoformat())
+            window = {'start': frm, 'through': (run_day-timedelta(days=1)).isoformat()}
     total, pages, newest = 0, 0, last
     while True:
-        rows = ctx.wb.call("statistics", path, params={"dateFrom": frm}) or []
+        rows = ctx.wb.call("statistics", path, params={"dateFrom": frm})
+        if not isinstance(rows,list):
+            raise ValueError("WB не вернул список записей статистики")
         for r in rows:
             upsert(ctx, r)
         ctx.c.commit()
@@ -34,10 +50,29 @@ def _pull(ctx, name, path, upsert) -> dict:
         pages += 1
         if rows:
             newest = max(newest or "", rows[-1]["lastChangeDate"])
-            ctx.save_state(name, {"last_change": newest})                                                        
-        if len(rows) < 80000:
+            if name == 'orders':
+                after = rows[-1]["lastChangeDate"]
+                if after <= frm:
+                    raise ValueError("WB не продвинул курсор статистики заказов")
+                window['next'] = after
+                ctx.save_state(name, {"last_change": newest, "orders_window": window})
+            else:
+                ctx.save_state(name, {"last_change": newest})
+        if not rows or (name != 'orders' and len(rows) < 80000):
             break
         frm = rows[-1]["lastChangeDate"]
+    if name == 'orders':
+                                                                             
+                                                                            
+        origin = datetime.fromisoformat(window['start'])
+        first = max(origin.date()+timedelta(days=bool(origin.hour or origin.minute or origin.second or origin.microsecond)),
+                    run_day-timedelta(days=89))
+        ctx.c.execute("""INSERT INTO raw_rows(account_id,source,row_key,row_date,data)
+            SELECT %s,'statistics_orders_complete',d::date::text,d::date,'{}'::jsonb
+            FROM generate_series(%s::date,%s::date,interval '1 day') d
+            ON CONFLICT(account_id,source,row_key) DO NOTHING""",(ctx.acc['id'],first,window['through']))
+        ctx.c.commit()
+        return {"rows":total,"pages":pages,"cursor":{"last_change":newest,"has_daily_coverage":True}}
     return {"rows": total, "pages": pages, "cursor": {"last_change": newest}}
 
 

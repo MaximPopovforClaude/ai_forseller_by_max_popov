@@ -12,6 +12,7 @@ def compute(c, shop: int, d_from: date, d_to: date) -> dict:
     tax = hist[-1] if hist else {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0}
     has_ip = any(t["regime"] == pnl_real.IP for t in hist)
     context_from = date(d_from.year, 1, 1) if has_ip else d_from
+    dated_tax = has_ip or any(t.get("vat_mode") for t in hist)
     A = defaultdict(lambda: defaultdict(float))
     W = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
     ends = {}
@@ -22,15 +23,15 @@ def compute(c, shop: int, d_from: date, d_to: date) -> dict:
         nm = g["nm_id"] or 0
         if "Продвижение" in bt or "Медиа" in bt:                                                          
             continue
-        if has_ip:
+        if dated_tax:
             ends[g["date_from"]] = g["date_to"]
             pnl_real.accumulate(W[g["date_from"]][nm], g)
         if g["date_to"] >= d_from.isoformat():
             pnl_real.accumulate(A[nm], g)
                                                                                 
                                                                               
-    ip_tax = defaultdict(float)
-    if has_ip:
+    period_tax = defaultdict(float)
+    if dated_tax:
         from .pnl_nm import _tax_at
         cumulative = defaultdict(float)
         for w, cells in sorted(W.items()):
@@ -45,7 +46,7 @@ def compute(c, shop: int, d_from: date, d_to: date) -> dict:
                     calc[nm][53] = allocated + calc[nm][55] + calc[nm][56]
             if ends[w] >= d_from.isoformat():
                 for nm, r in calc.items():
-                    ip_tax[nm] += r[53]
+                    period_tax[nm] += r[53]
     ads, bonus = {}, {}
     for r in c.execute("""SELECT nm_id, sum((data->>'ads_upd')::numeric) s, sum(coalesce((data->>'ads_bonus')::numeric, 0)) b FROM agg_nm_day
                           WHERE account_id=%s AND day BETWEEN %s AND %s GROUP BY 1""", (shop, d_from, d_to)):
@@ -61,8 +62,8 @@ def compute(c, shop: int, d_from: date, d_to: date) -> dict:
     rows = []
     for nm in set(A) | {k for k, v in ads.items() if v} | set(ext):
         R = pnl_real.calc(A[nm], tax)
-        if has_ip:
-            R[53] = ip_tax[nm]
+        if dated_tax:
+            R[53] = period_tax[nm]
         ad_in, ad_ext, give = ads.get(nm, 0.0), ext[nm]["ext"], ext[nm]["give"]
         profit = R[51] + R[53] - ad_in - ad_ext - give
         cost = R[47]

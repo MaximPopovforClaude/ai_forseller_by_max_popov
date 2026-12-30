@@ -53,7 +53,7 @@ def price_diff(c, acc_id: int, snap_at) -> int:
     """Сравнить снимок цен snap_at с предыдущим снимком: цена, скидка, итоговая цена по каждому размеру."""
     rows = c.execute(
         """WITH prev AS (SELECT max(snap_at) t FROM prices_snap WHERE account_id=%(a)s AND snap_at < %(s)s)
-           SELECT n.nm_id, n.size_id, p.price op, n.price np, p.discount od, n.discount nd,
+           SELECT n.nm_id, n.size_id, prev.t AS previous_at, p.price op, n.price np, p.discount od, n.discount nd,
                   p.discounted_price odp, n.discounted_price ndp
            FROM prices_snap n JOIN prev ON true
            JOIN prices_snap p ON p.account_id=n.account_id AND p.snap_at=prev.t AND p.nm_id=n.nm_id AND p.size_id=n.size_id
@@ -62,8 +62,8 @@ def price_diff(c, acc_id: int, snap_at) -> int:
         {"a": acc_id, "s": snap_at}).fetchall()
     for r in rows:
         _add(c, acc_id, r["nm_id"], "price", f"price:{r['size_id']}",
-             {"price": float(r["op"] or 0), "discount": float(r["od"] or 0), "final": float(r["odp"] or 0)},
-             {"price": float(r["np"] or 0), "discount": float(r["nd"] or 0), "final": float(r["ndp"] or 0)})
+             {"observed_at": r["previous_at"].isoformat(), "price": float(r["op"] or 0), "discount": float(r["od"] or 0), "final": float(r["odp"] or 0)},
+             {"observed_at": snap_at.isoformat(), "price": float(r["np"] or 0), "discount": float(r["nd"] or 0), "final": float(r["ndp"] or 0)})
     return len(rows)
 
 

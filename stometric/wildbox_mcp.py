@@ -21,13 +21,22 @@ MARKET_READS = frozenset({
     "count_posts", "search_posts", "get_blogger_card", "get_blogger_scorecard", "get_blogger_subjects",
     "get_blogger_top_posts", "bloggers_card", "bloggers_posts", "bloggers_ids",
 })
+                                                                            
+                                                                  
+V2_MARKET_READS = frozenset({
+    "find_market_ids", "find_market_niches", "find_market_niches_monthly", "find_market_trending_queries",
+    "get_market_card", "get_market_card_attributes", "get_market_categories", "get_market_cluster_conversions",
+    "get_market_delivery", "get_market_product_queries", "get_market_query_cluster", "get_market_sales",
+    "get_market_search_queries", "get_market_seasonality", "get_market_trends",
+    "seo_keywords", "seo_suggestions", "seo_positions", "seo_clusters", "seo_words", "seo_occurrence",
+})
 _PRIVATE = {"cabinet", "cabinets", "account", "accounts", "workspace", "workspaces", "internal",
             "user", "users", "autoreviews", "credentials", "token", "secret", "customer", "customers"}
 _WRITE = {"add", "apply", "archive", "answer", "cancel", "change", "confirm", "control", "create",
           "delete", "edit", "execute", "hide", "import", "publish", "remove", "run", "save", "send",
           "set", "start", "stop", "submit", "unhide", "unpublish", "update", "upload", "write"}
 _READ_REPORTS = {"analytics", "card", "categories", "counts", "dynamics", "filters", "frequency",
-                 "history", "keywords", "list", "positions", "products", "queries", "search", "stats",
+                 "history", "seasonality", "predict", "keyword", "product", "keywords", "list", "positions", "products", "queries", "search", "stats",
                  "subjects", "suggestions", "summary", "top", "trend", "trends"}
 
 
@@ -59,6 +68,8 @@ def assistant_access(item):
     if name == "get_external_analytics" and not {"schema_name", "params"}.issubset(_field_map(fields)):
         return "unverified"
     if name in MARKET_READS:
+        return "market_read"
+    if name in V2_MARKET_READS and annotations.get("readOnlyHint") is True:
         return "market_read"
                                                                                  
                                                                                     
@@ -171,6 +182,26 @@ class WildboxHTTPError(WildboxError):
         super().__init__(f"Wildbox HTTP {status}")
 
 
+class ReportParameterError(WildboxError):
+    def __init__(self, name, fields):
+        self.fields = set(fields)
+        suffix = " (" + ", ".join(sorted(fields)) + ")" if fields else ""
+        super().__init__(f"Wildbox отклонил параметры {name}{suffix}")
+
+
+def report_error(name, args, detail):
+    """Report a fixed reason without returning arbitrary provider text."""
+    message = json.dumps(detail, ensure_ascii=False, default=str)[:16000].lower()
+    if re.search(r"rate.?limit|too many requests|quota|квот|лимит запросов", message):
+        return WildboxHTTPError(429)
+    if re.search(r"forbidden|unauthori[sz]ed|permission denied|access denied|subscription|тариф|нет доступа", message):
+        return WildboxError(f"Wildbox ограничил доступ к {name}. Проверьте доступность отчёта в тарифе.")
+    if re.search(r"invalid|validation|unknown field|unsupported|required|allowed|not permitted|допустим|неверн|неизвестн|параметр", message):
+        fields = [k for k in args if _identifier(k) and re.search(r"\b"+re.escape(k)+r"\b", message)]
+        return ReportParameterError(name, fields)
+    return WildboxError(f"Wildbox отклонил запрос {name}. Причину в ответе определить не удалось.")
+
+
 class WildboxNetworkError(WildboxError, ConnectionError):
     pass
 
@@ -270,6 +301,8 @@ class Client:
         if "error" in msg:
             error = msg["error"]
             code = error.get("code") if isinstance(error, dict) else None
+            if method == "tools/call" and params.get("name") in V2_MARKET_READS:
+                raise report_error(params["name"], params.get("arguments", {}), error)
             suffix = f" ({code})" if type(code) is int else ""
             raise WildboxError(f"Wildbox отклонил {method}{suffix}")
         if not isinstance(msg.get("result"), dict):
@@ -281,13 +314,22 @@ class Client:
         return msg
 
     def tools(self):
+                                                                              
+                                                                            
+        if hasattr(self, "_report_catalog"):
+            yield from self._report_catalog
+            return
         cursor = None
         seen = set()
+        total = 0
         for _ in range(100):
             result = self._rpc("tools/list", {"cursor": cursor} if cursor else {})["result"]
             items = result.get("tools")
             if not isinstance(items, list) or not all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in items):
                 raise WildboxError("Wildbox вернул неизвестный формат списка инструментов")
+            total += len(items)
+            if total > 2048:
+                raise WildboxError("Каталог превышает предел в 2048 инструментов")
             yield from items
             cursor = result.get("nextCursor")
             if not cursor:
@@ -407,75 +449,69 @@ class Client:
                 raise WildboxError("Нужна схема внешней аналитики Wildbox")
         return name, args
 
-    def product_report(self, args):
-        """Use a shop's advertised public product report for a fixed list of WB SKUs."""
+    def report_reference(self, report):
+        from . import wildbox_reference
+        from .wildbox_reports import NOVEMBER_REPORTS
+        if report not in NOVEMBER_REPORTS.values():
+            raise WildboxError("Справочник доступен только для рыночных отчётов сервиса")
         items = list(self.tools())
+        matches = [item for item in items if item["name"] == report]
+        if len(matches) != 1 or assistant_access(matches[0]) != "market_read":
+            raise WildboxError("Метод недоступен для чтения рыночных данных этого магазина")
+        return wildbox_reference.read(self, items, matches[0])
+
+    def report_method(self, args, *, read_reference=False):
+        from .wildbox_reports import NOVEMBER_REPORTS, comparison_request, resolve_native
+        from . import wildbox_reference
+        items = list(self.tools())
+        exact = [item for item in items if item["name"] == NOVEMBER_REPORTS.get(args.get("schema_name"))]
+        if exact:
+            reference = {}
+            if read_reference and len(exact) == 1:
+                comparison = comparison_request(args)
+                reference = wildbox_reference.read(self, items, exact[0], followed_by_data=True, comparison=comparison)
+                if comparison:
+                    mapping = {**wildbox_reference.schema_metrics(exact[0]), **reference.get("metrics_map", {})}
+                    reference = {**reference, "metrics_map":mapping}
+            self._report_reference=reference
+            return resolve_native(items, args, reference)
         try:
             self.analytics_tool(items)
         except CatalogMismatch:
-            pass
-        else:
-            return self.call("get_external_analytics", **args)
-        params = args["params"]
-        ids = [int(i) for i in params["product_ids"].split(",")]
-        from datetime import date,timedelta
-        from .config import today_msk
-        if "period" in params:
-            end = today_msk()-timedelta(days=1)
-            start = end-timedelta(days=params["period"]-1)
-        else:
-            start,end = (date.fromisoformat(params[k]) for k in ("date_from","date_to"))
-        candidates = []
-        for item in items:
-            if assistant_access(item)!="market_read" or _words(item["name"]) - {
-                    "external","market","wb","get","read","products","list","stats","top","summary","analytics"}:
-                continue
-            if not {"external","products"} <= _words(item["name"]):
-                continue
-            props = _properties(item)
-            id_key = next((k for k in ("product_ids","nm_ids","wb_articles") if k in props), None)
-            if not id_key or not isinstance(props[id_key], dict):
-                continue
-            typ = props[id_key].get("type")
-            if typ not in ("string","array"):
-                continue
-            values = ids if (props[id_key].get("items") or {}).get("type")!="string" else list(map(str,ids))
-            inputs = {id_key: values if typ=="array" else params["product_ids"]}
-            if {"date_from","date_to"} <= props.keys():
-                inputs.update(date_from=start.isoformat(),date_to=end.isoformat())
-            elif "period" in props and ("period" in params or end==today_msk()-timedelta(days=1)):
-                inputs["period"] = (end-start).days+1
-            else:
-                continue
-            if "marketplace" in props:
-                values = (props["marketplace"] or {}).get("enum") or ["wb"]
-                wb = next((x for x in values if str(x).lower() in ("wb","wildberries")),None)
-                if wb is None:
-                    continue
-                inputs["marketplace"] = wb
-            if "limit" in props:
-                inputs["limit"] = args["max_rows"]
-            if not set(item["inputSchema"].get("required",[]))-inputs.keys():
-                candidates.append((item["name"],inputs))
-        if len(candidates)!=1:
-            raise WildboxError("В каталоге Wildbox не удалось выбрать отчёт по артикулам за период")
-        name, inputs = candidates[0]
-        result = self.call(name, **inputs)
-        if isinstance(result,dict) and isinstance(result.get("data"),dict):
-            result = result["data"]
-        rows = result if isinstance(result,list) else next((result[k] for k in ("rows","products","items","data")
-                if isinstance(result,dict) and isinstance(result.get(k),list)),None)
-        if rows is None:
-            raise WildboxError("Wildbox изменил структуру ответа отчёта по товарам")
-        normalized = []
-        for row in rows:
-            if not isinstance(row,dict):
-                raise WildboxError("Wildbox вернул неизвестную строку отчёта")
-            product_id = row.get("nm_id") or row.get("wb_article") or row.get("product_id") or row.get("id")
-            if not str(product_id).isdigit() or int(product_id) not in ids:
-                raise WildboxError("В ответе Wildbox расходятся запрошенные артикулы")
-            normalized.append({**row, "id":int(product_id)})
-        return {"rows":normalized, "notes":result.get("notes") if isinstance(result,dict) else None}
+            return resolve_native(items,args)
+        if args.get("schema_name") == "external.keywords.list" and not ({"period","date_from","date_to"} & args["params"].keys()):
+            args = {**args, "params": {**args["params"], "period": 30}}
+                                                                                
+                                                                          
+        if args.get("schema_name")=="external.products.top" and isinstance(args.get("extra_fields"),str):
+            args={**args,"extra_fields":",".join(k for k in args["extra_fields"].split(",") if k not in ("vno","avg_price","cerebro_proceeds"))}
+        return "get_external_analytics", args
+
+    def product_report(self, args):
+        """Resolve an internal market dataset against the connected account's catalog."""
+        from .wildbox_reports import cerebro_active, normalize, reference_mapping
+        self._report_catalog = list(self.tools())
+        try:
+            name, inputs = self.report_method(args, read_reference=True)
+            try:
+                data = self.call(name, **inputs)
+            except ReportParameterError as exc:
+                                                                             
+                                                                                    
+                if name not in V2_MARKET_READS or exc.fields != {"fields"} or "fields" not in inputs:
+                    raise
+                item = next(item for item in self._report_catalog if item["name"] == name)
+                if "fields" in item["inputSchema"].get("required", []):
+                    raise
+                time.sleep(GAP_S)
+                data = self.call(name, **{k: v for k, v in inputs.items() if k != "fields"})
+            reference=getattr(self,"_report_reference",{})
+            return normalize(args["schema_name"], data, args,
+                             mapping=reference_mapping(reference, inputs.get("breakdown")),
+                             cerebro_requested=cerebro_active(inputs) is True)
+        finally:
+            self._report_reference={}
+            del self._report_catalog
 
     def call(self, tool: str, **args):
         dataset = args.get("schema_name")
@@ -491,15 +527,37 @@ class Client:
                     continue
                 if delay:
                     raise WildboxHTTPError(429)
+                if name in V2_MARKET_READS:
+                    raise report_error(name, args, [parts, result.get("structuredContent")])
                 raise WildboxError("Wildbox отклонил запрос инструмента")
             value = result.get("structuredContent")
+            parsed_text = value is None
             if value is None:
                 try:
-                    value = json.loads("\n".join(parts))
+                    try:
+                        value = json.loads("\n".join(parts))
+                    except ValueError:
+                        if len(parts) < 2 or name not in V2_MARKET_READS:
+                            raise
+                        value = [json.loads(part) for part in parts]
                 except (ValueError, RecursionError):
                     raise WildboxError("Wildbox вернул неизвестный формат данных инструмента") from None
             if isinstance(value, dict) and set(value) == {"result"}:
                 value = value["result"]
+            if name in V2_MARKET_READS and isinstance(value, str):
+                parsed_text = True
+                try:
+                    value = json.loads(value)
+                except (ValueError, RecursionError):
+                    raise WildboxError(f"Wildbox вернул ответ {name} в неизвестном формате") from None
+            if parsed_text:
+                decoded = json.dumps(value, ensure_ascii=False)
+                if self._token in decoded or "wildbox_token=" in decoded.lower():
+                    raise WildboxError("Ответ Wildbox содержит данные подключения")
+            if isinstance(value, dict) and (value.get("error") or value.get("isError") or value.get("success") is False):
+                if name in V2_MARKET_READS:
+                    raise report_error(name, args, value.get("error") or value.get("message") or value.get("detail"))
+                raise WildboxError("Wildbox сообщил об ошибке при подготовке отчёта")
             if tool == "get_external_analytics":
                 if not isinstance(value, dict):
                     raise WildboxError("В ответе нет данных аналитики Wildbox")

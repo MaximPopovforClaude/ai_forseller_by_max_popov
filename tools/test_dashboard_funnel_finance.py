@@ -24,13 +24,15 @@ def fixture(**extra):
 
 
 class FunnelFinance(unittest.TestCase):
-    def compute(self, rows, tx=None, periods=None, *, legacy=False, costs=None):
+    def compute(self, rows, tx=None, periods=None, *, legacy=False, costs=None, details=False):
         periods = periods or {'day':(DAY,DAY)}
         with patch.object(nm_day,'iter_cached',side_effect=lambda *a:iter(rows)), \
              patch.object(real_week,'weekly_deliveries',return_value=[]), \
              patch.object(buyout,'needed',return_value=True),patch.object(buyout,'for_nms',return_value=.8), \
              patch.object(fo,'cost_history',return_value=costs or {}):
-            return dash5.compute(TaxDB([tx or tax('УСН доход',.06)]),1,DAY,custom=periods,funnel_first=not legacy)['values']
+            result = dash5.compute(TaxDB([tx or tax('УСН доход',.06)]),1,DAY,custom=periods,
+                                   funnel_first=not legacy, daily_profit_details=details)
+            return result if details else result['values']
 
     def test_full_order_chain_scales_quantity_and_revenue_separately(self):
         row=fixture(); saved=copy.deepcopy(row)
@@ -100,6 +102,62 @@ class FunnelFinance(unittest.TestCase):
         for n in (12,13,121,15,16,17,18,20,21,22,24,25,35,89):self.assertIsNone(v[n],n)
         self.assertEqual(v[7],400);self.assertEqual(v[8],4);self.assertEqual(v[23],-200)
 
+    def test_partial_profit_uses_only_complete_products_and_preserves_known_expenses(self):
+        complete = fixture()
+        missing = {**fixture(), 'nm_id':102, 'f_orders':3, 'cost_orders':None, 'ads_upd':1000}
+        overhead = {**fixture(), 'nm_id':103, 'f_orders':0, 'f_orders_sum':0, 'ads_upd':340}
+        for tx in (tax('УСН доход', .06), tax('УСН доходы-расходы', .15),
+                   tax('ОСНО', .2, .2), tax('Другая СНО')):
+            with self.subTest(tax=tx['regime']):
+                result = self.compute([complete, missing, overhead], tx, details=True)
+                self.assertIsNone(result['values']['day'][35])
+                partial = result['profit_coverage']['day']
+                expected = self.compute([complete, overhead], tx)['day'][35]
+                self.assertLess(expected, 0)
+                self.assertEqual(partial['value'], round(expected, 2))
+                self.assertEqual((partial['known'],partial['total']), (5,8))
+                self.assertEqual([x['nm_id'] for x in partial['examples']], [102])
+                self.assertIn({'label':'себестоимость на дату заказа', 'products':1}, partial['reasons'])
+
+    def test_total_uses_exact_dashboard_partial_and_keeps_strict_cell_unknown(self):
+        from stometric import api_total
+        from stometric.tabs import basic
+        day=str(DAY)
+        partial = self.compute([fixture(), {**fixture(), 'nm_id':102,'cost_orders':None}],
+                               periods={day:(DAY,DAY)}, details=True)
+        tab={"columns":[{"field":day}],"rows":[{"row":n,day:10} for n in api_total.WB_ROW.values()]}
+        f=dict(date_from=DAY,date_to=DAY,total_order_profit=True)
+        with patch.object(by_days,'compute',return_value=tab), patch.object(dash5,'compute',return_value=partial) as calc:
+            report=basic.by_days(None,1,f)
+            self.assertTrue(calc.call_args.kwargs['daily_profit_details'])
+            self.assertIsNone(report["order_profit"][day])
+        with patch.object(api_total,"_cached",return_value=report):
+            result=api_total._wb(None,1,f)[0][day]
+            self.assertEqual(result["order_profit"],153.8)
+            self.assertEqual((result["order_gap"]["known"],result["order_gap"]["total"]),(5,10))
+            self.assertTrue(result["order_gap"]["reasons"])
+            self.assertNotIn("examples",result["order_gap"])
+            report["order_profit"][day]=0
+            self.assertEqual(api_total._wb(None,1,f)[0][day]["order_profit"],0)
+
+    def test_profit_coverage_handles_zero_unknown_days_and_complete_recovery(self):
+        missing = {**fixture(), 'nm_id':102, 'cost_orders':None}
+        today = {**fixture(), 'ads_upd':279}                                         
+        previous = DAY - timedelta(days=1)
+        periods = {'day':(DAY, DAY), 'previous':(previous, previous)}
+        tx = tax('Другая СНО')
+        result = self.compute([{**missing,'day':previous}, today, missing], tx, periods, details=True)
+        self.assertIsNone(result['profit_coverage']['previous']['value'])
+        self.assertEqual(result['profit_coverage']['previous']['known'], 0)
+        self.assertEqual(result['profit_coverage']['day']['value'], 0)
+        unknown = {**missing, 'f_orders':None,'f_orders_sum':None}
+        result = self.compute([today,unknown], tx, details=True)
+        self.assertEqual(result['profit_coverage'], {})
+        self.assertIn('полный дневной отчёт', result['profit_gaps']['day'][0])
+        repaired = self.compute([today,{**missing,'cost_orders':80}], tx, details=True)
+        self.assertIsNotNone(repaired['values']['day'][35])
+        self.assertEqual(repaired['profit_coverage'], {})
+
     def test_known_zero_funnel_preserves_real_advertising_loss(self):
         r=fixture();r.update(f_orders=0,f_orders_sum=0)
         v=self.compute([r])['day']
@@ -123,7 +181,8 @@ class FunnelFinance(unittest.TestCase):
 
     def test_day_dashboard_keeps_actuals_and_uses_new_drr_denominator(self):
         with patch.object(nm_day,'iter_cached',return_value=iter([fixture()])):
-            result=by_days.compute(TaxDB([tax('УСН доход',.06)]),1,DAY,DAY,[101])
+            with patch("stometric.exclusions.excluded",return_value=set()):
+                result=by_days.compute(TaxDB([tax('УСН доход',.06)]),1,DAY,DAY,[101])
         rows={r['row']:r for r in result['rows']};d=str(DAY)
         for col in (d,'2026-11'):
             self.assertEqual(rows[121][col],525)

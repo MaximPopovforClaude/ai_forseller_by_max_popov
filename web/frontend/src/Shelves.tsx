@@ -30,7 +30,7 @@ function Cards({ rows, hasWas, gone }: { rows: Card[]; hasWas: boolean; gone?: b
           <td className="n">{gone ? <>было {r.pos_was}</> : <>{r.pos}<Move pos={r.pos} was={r.pos_was} hasWas={hasWas} /></>}</td>
           <td>{r.photo && <img src={r.photo} className="thumb" alt="" loading="lazy" />}</td>
           <td><a href={wb(r.nm_id)} target="_blank" rel="noreferrer">{r.nm_id}</a>{r.ours && <b> · наш</b>}
-            <div className="hint">{r.brand ? `${r.brand} · ` : ""}{(r.name || "").slice(0, 60)}</div></td>
+            <div className="hint">{r.brand ? `${r.brand} · ` : ""}<span data-screen-field="productname">{(r.name || "").slice(0, 60)}</span></div></td>
           <td>{r.supplier}</td>
           <td className="n">{r.price != null ? nf.format(r.price) + " ₽" : ""}</td>
           <td className="n">{r.rating ?? ""}{r.feedbacks != null && <div className="hint">{nf.format(r.feedbacks)} отз.</div>}</td>
@@ -110,7 +110,7 @@ export function Shelves({ shop }: { shop: number }) {
           return (
             <tr key={r.nm_id} style={{ cursor: "pointer" }} onClick={() => setNm(r.nm_id)}>
               <td>{r.photo && <img src={r.photo} className="thumb" alt="" loading="lazy" />}</td>
-              <td><b>{r.vendor_code || r.nm_id}</b><div className="hint">{r.nm_id} · {(r.title || "").slice(0, 50)}</div></td>
+              <td><b>{r.vendor_code || r.nm_id}</b><div className="hint">{r.nm_id} · <span data-screen-field="productname">{(r.title || "").slice(0, 50)}</span></div></td>
               <td>{r.subject}</td>
               <td className="n"><b>{r.in_n}</b>{dlt !== 0 && <span className={dlt > 0 ? "t-good" : "t-bad"}> {dlt > 0 ? "+" : ""}{dlt}</span>}</td>
               <td className="n">{r.best ?? "—"}</td>

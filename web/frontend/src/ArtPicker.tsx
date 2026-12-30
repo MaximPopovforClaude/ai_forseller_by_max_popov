@@ -48,7 +48,7 @@ export function ArtPicker({ shop, value, onChange, only }: { shop: number; value
     <div className="ap" ref={box}>
       <button className="ap-btn" onClick={() => setOpen(!open)} title="Выбрать артикулы из списка">
         {sel.length === 1 && arts.find((a) => a.nm_id === sel[0])?.photo && <img src={arts.find((a) => a.nm_id === sel[0])!.photo!} alt="" />}
-        <span>{label}</span> ▾
+        <span data-screen-field={sel.length === 1 ? "article" : undefined}>{label}</span> ▾
       </button>
       {open && (
         <div className="ap-pop">
@@ -61,7 +61,7 @@ export function ArtPicker({ shop, value, onChange, only }: { shop: number; value
               const n = g.ids.filter((i) => sel.includes(i)).length;
               return <button key={g.kind + g.name} className={"ap-g" + (n === g.ids.length ? " on" : n ? " part" : "") + (g.kind === "grp" ? " own" : "")}
                 title={(g.kind === "subj" ? "Предмет" : "Склейка") + ": отметить все артикулы группы, повторно — снять"} onClick={() => flipGroup(g.ids)}>
-                {g.kind === "grp" ? "🔗 " : ""}{g.name} <span>{n ? `${n}/` : ""}{g.ids.length}</span></button>;
+                {g.kind === "grp" ? "🔗 " : ""}<span data-screen-field="subject">{g.name}</span> <span>{n ? `${n}/` : ""}{g.ids.length}</span></button>;
             })}
           </div>}
           <div className="ap-list">

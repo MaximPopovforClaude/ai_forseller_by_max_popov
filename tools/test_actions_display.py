@@ -56,9 +56,9 @@ class Display(unittest.TestCase):
             a=manager.board(c,7,14,DAY)
             prices.assert_not_called(); ad.assert_not_called()
             for row in a['rows']:
-                self.assertNotIn('price_spp_days',row); self.assertNotIn('ads',row)
+                self.assertNotIn('price_before_spp_days',row); self.assertNotIn('price_spp_days',row); self.assertNotIn('ads',row)
             b=manager.board(c,7,14,DAY,ads=True,prices=True)
-            prices.assert_called_once_with(c,7,date(2026,10,31),DAY,None,percentages={})
+            prices.assert_called_once_with(c,7,date(2026,10,31),DAY,None,percentages={},before_spp={})
             by={r['nm_id']:r for r in b['rows']}
             self.assertEqual(by[1]['price_spp_days'],{str(DAY):80})
             self.assertEqual(by[2]['price_spp_days'],{})
@@ -98,19 +98,28 @@ class Sql(unittest.TestCase):
         cases=[(7,1,'2026-11-12',{'orders':3,'orders_sum_spp':2593.47,'orders_sum':3000,'f_orders':99}),
                (7,1,'2026-11-13',{'orders':0,'orders_sum_spp':0}),
                (7,2,'2026-11-12',{'orders':2}),
-               (7,2,'2026-11-13',{'orders':2,'orders_sum_spp':0}),
+               (7,2,'2026-11-13',{'orders':2,'orders_sum_spp':0,'orders_sum':0}),
                (7,1,'2026-11-14',{'orders':1,'orders_sum_spp':500}),
                (7,1,'2026-10-31',{'orders':1,'orders_sum_spp':600}),
                (8,1,'2026-11-12',{'orders':1,'orders_sum_spp':9999})]
         for shop,nm,day,data in cases:
             self.c.execute('INSERT INTO agg_nm_day VALUES(%s,%s,%s,%s::jsonb)',(shop,nm,day,json.dumps(data)))
-        percentages = {}
-        result=action_charts.daily_prices(self.c,7,date(2026,10,31),date(2026,11,14),percentages=percentages)
+        percentages, before = {}, {}
+        result=action_charts.daily_prices(self.c,7,date(2026,10,31),date(2026,11,14),percentages=percentages,before_spp=before)
+        self.assertEqual(before,{1:{'2026-11-12':1000,'2026-11-13':None},2:{'2026-11-12':None,'2026-11-13':0}})
         self.assertEqual(percentages[1], {"2026-11-12":13.55,"2026-11-13":None})
         self.assertEqual(result,{1:{'2026-11-12':864.49,'2026-11-13':None},2:{'2026-11-12':None,'2026-11-13':0}})
         tax={'regime':'Другая СНО','rate':0,'vat':0,'vat_wb':0}
+        day = date.fromisoformat(cases[0][2])
+        entry = action_charts.entry_series([dict(cases[0][3], day=day, nm_id=1)], [day], (day,day), {1:1}, 1, tax, DAY)
+        self.assertEqual(entry['series']['price_before_spp'], [before[1][str(day)]])
         chart=action_charts.values({DAY:cases[0][3]},[DAY],.8,tax)
         self.assertEqual(chart['price_spp'],[result[1]['2026-11-12']])
+        self.assertNotIn('price_before_spp',chart)
+        wb=action_charts.values({day:cases[0][3]},[date(2026,11,11),day,DAY],.8,tax,(day,DAY),funnel=True)
+        self.assertEqual(wb['price_before_spp'],[None,before[1][str(day)],None])
+        self.assertEqual(wb['price_spp'],[None,result[1][str(day)],None])
+        self.assertEqual({len(values) for values in wb.values()},{3})
         self.assertEqual(action_charts.daily_prices(self.c,9,date(2026,11,1),DAY),{})
         self.assertEqual(action_charts.daily_prices(self.c,7,DAY,DAY),{1:{str(DAY):None},2:{str(DAY):0}})
 
@@ -118,6 +127,10 @@ class Sql(unittest.TestCase):
         sql=(ROOT/'stometric/migrations/138_actions_display_news.sql').read_text()
         self.c.raw(sql); self.c.raw(sql)
         self.assertEqual(self.c.execute('SELECT count(*) n FROM service_news').fetchone()['n'],0)
+        sql=(ROOT/'stometric/migrations/202_price_before_spp_news.sql').read_text()
+        self.c.raw(sql); self.c.raw(sql)
+        count=self.c.execute("SELECT count(*) n FROM service_news WHERE tabs=ARRAY['mgr_actions','entry_points']").fetchone()
+        self.assertEqual(count['n'],0)
 
 
 if __name__=='__main__': unittest.main()

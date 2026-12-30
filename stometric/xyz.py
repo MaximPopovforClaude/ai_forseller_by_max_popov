@@ -41,7 +41,7 @@ def orders(c, shop, start, end, nms):
     complete = bool(state and state['covered_from'] and state['covered_to'] and
                     state['covered_from'] <= start and state['covered_to'] >= end)
     from . import wb_demand
-    data = wb_demand.summary(c,shop,start,end,list(nms)) if n else {}
+    data = wb_demand.summary(c, shop, start, end, list(nms), quantities_only=True) if n else {}
     created = {}
     for r in c.execute("SELECT nm_id, data->>'createdAt' created FROM nomenclature WHERE account_id=%s AND nm_id=ANY(%s)", (shop, list(nms))):
         try:

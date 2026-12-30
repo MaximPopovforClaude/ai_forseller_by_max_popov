@@ -37,13 +37,13 @@ export function RecoMap({ shop, nm }: { shop: number; nm: number }) {
       <div className="hint">Очередь для ответов — по приоритетам; ниже в карте — сопутствующие (замены по регламенту не советуем). Локомотивы — тег «локомотив» в группах артикулов.</div>
       <table className="acc-t"><tbody>{(m.queue || []).map((x, i) => <tr key={x.nm_id}>
         <td>{i + 1}</td><td>{x.photo && <img className="thumb" src={x.photo} alt="" />}</td>
-        <td>{x.vendor_code || x.nm_id}<div className="hint">{(x.title || "").slice(0, 60)} · арт. {x.nm_id}</div></td><td>{x.kind_t}</td><td>{x.why}</td></tr>)}
+        <td>{x.vendor_code || x.nm_id}<div className="hint"><span data-screen-field="productname">{(x.title || "").slice(0, 60)}</span> · арт. {x.nm_id}</div></td><td>{x.kind_t}</td><td>{x.why}</td></tr>)}
         {!(m.queue || []).length && <tr><td className="hint">Сейчас советовать нечего: нет подходящих товаров в наличии с рейтингом от 4,7.</td></tr>}</tbody></table></div>}
     {err && <div className="err">{err}</div>}
     <table className="acc-t"><tbody>
       {live.map((x) => <tr key={x.nm_id} style={{ opacity: x.ok === false ? 0.45 : 1 }}>
         <td>{x.photo && <img className="thumb" src={x.photo} alt="" />}</td>
-        <td>{x.vendor_code || x.nm_id}<div className="hint">{(x.title || "").slice(0, 60)} · арт. {x.nm_id}</div></td>
+        <td>{x.vendor_code || x.nm_id}<div className="hint"><span data-screen-field="productname">{(x.title || "").slice(0, 60)}</span> · арт. {x.nm_id}</div></td>
         <td>{x.kind === "alt" ? (m.reg ? "замена — не советуем" : "замена") : m.reg ? "сопутствующий" : "дополняет"}</td>
         <td style={{ maxWidth: 260 }}>{x.why}</td>
         <td><label><input type="checkbox" checked={!!x.pinned} disabled={busy} onChange={(e) => upd(x, { pinned: e.target.checked })} /> закрепить</label>{" "}

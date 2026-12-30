@@ -59,7 +59,7 @@ def _d(a, b):
     return a / b if b else 0
 
 
-def compute(c, shop: int, df: date, dt: date, nm_ids=None, *, order_source="funnel") -> dict:
+def compute(c, shop: int, df: date, dt: date, nm_ids=None, *, order_source="funnel", monthly=False) -> dict:
     if order_source not in ("funnel", "statistics"):
         raise ValueError("Unknown dashboard order source")
     report_rows = DASHBOARD_ROWS
@@ -70,43 +70,114 @@ def compute(c, shop: int, df: date, dt: date, nm_ids=None, *, order_source="funn
         report_rows = [(n, lab, overrides.get(n, k), sign, fmt) for n, lab, k, sign, fmt in ROWS]
         labels = {n: lab for n, lab in _LABELS.items() if n not in (8, 16)}
     rows = nm_day.iter_cached(c, shop, df, dt, nm_ids)
-    tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1", (shop, dt)).fetchone() \
-        or {"regime": "Другая СНО", "rate": 0}
+    from .. import vat
+    history = vat.timeline(c, shop, dt)
+    tax = history[-1] if history else vat.EMPTY
     S = defaultdict(lambda: defaultdict(float))
     missing = defaultdict(set)
     funnel_keys = {"f_orders", "f_orders_sum", "f_orders_sum_spp"}
-    for raw in rows:
-        r = funnel_orders.project(raw, {}, vat_enabled=False)
-        for _, _, k, _, _ in ROWS:
-            if isinstance(k, str) and k != "tax":
-                for col in (r["day"], r["day"].strftime("%Y-%m")):
-                    if r.get(k) is not None:
-                        S[col][k] += float(r[k])
-                    elif k in funnel_keys:
-                        missing[col].add(k)
+    source = funnel_orders.report_rows(c, shop, df, dt, nm_ids, rows)
+    fields = [k for _, _, k, _, _ in ROWS if isinstance(k, str) and k != "tax"]
+    seen = set()
+    for r in funnel_orders.finance_rows(c, shop, source, {}, vat_enabled=False, financial=False):
+        day = r["day"]
+        month = day.isoformat()[:7]
+        if r.get("nm_id") is not None or r.get("f_orders") is not None:
+            seen.add(month)
+        for k in fields:
+            value = r.get(k)
+            if value is not None:
+                amount = float(value)
+                S[day][k] += amount
+                S[month][k] += amount
+            elif k in funnel_keys:
+                missing[day].add(k)
+                missing[month].add(k)
     days = []
     d = dt
     while d >= df:
         days.append(d)
         d = date.fromordinal(d.toordinal() - 1)
+    statistics = ('orders','orders_sum','orders_sum_spp','ok_orders','ok_orders_sum','cx_orders','cx_orders_sum')
+    covered = {r['row_date'] for r in c.execute("""SELECT row_date FROM raw_rows
+        WHERE account_id=%s AND source='statistics_orders_complete' AND row_date BETWEEN %s AND %s""",(shop,df,dt))}
+                                                                         
+                                                 
+    if covered or nm_ids:
+        from ..exclusions import excluded
+        ignored=list(excluded(c,shop))
+                                                                                  
+        fresh={r['day']:r for r in c.execute("""SELECT order_dt::date AS day,count(*) AS orders,
+            sum(price_with_disc) AS orders_sum,sum(finished_price) AS orders_sum_spp,
+            count(*) FILTER(WHERE NOT is_cancel) AS ok_orders,coalesce(sum(price_with_disc) FILTER(WHERE NOT is_cancel),0) AS ok_orders_sum,
+            count(*) FILTER(WHERE is_cancel) AS cx_orders,coalesce(sum(price_with_disc) FILTER(WHERE is_cancel),0) AS cx_orders_sum
+            FROM orders WHERE account_id=%s AND order_dt>=%s AND order_dt<%s::date+1
+              AND (%s::bigint[] IS NULL OR nm_id=ANY(%s::bigint[])) AND NOT(nm_id=ANY(%s::bigint[]))
+            GROUP BY order_dt::date""",(shop,df,dt,nm_ids or None,nm_ids or None,ignored))}
+        for day in covered | fresh.keys():
+            values=fresh.get(day)
+            for k in statistics:
+                if values and values[k] is None:
+                    S[day].pop(k,None)
+                else:
+                    S[day][k]=float(values[k]) if values else 0
+    for day in days:
+        month=day.strftime('%Y-%m')
+        for k in funnel_keys:
+            if k not in S[day]:
+                missing[month].add(k)
+        for k in statistics:
+            if k not in S[day] or (day not in covered and not S[day].get('orders')):
+                missing[day].add(k)
+                missing[month].add(k)
+    for month in {d.strftime('%Y-%m') for d in days}:
+        for k in statistics:
+            S[month][k]=sum(S[d].get(k,0) for d in days if d.strftime('%Y-%m')==month)
     cols = []
     for d in days:                                                                                 
         nxt = date.fromordinal(d.toordinal() + 1)
         if d == dt or nxt.month != d.month:
             cols.append(d.strftime("%Y-%m"))
-        cols.append(d)
+        if not monthly:
+            cols.append(d)
+    def tax_for(col):
+        if isinstance(col, date):
+            start = end = col
+        else:
+            month_days = [day for day in days if day.isoformat()[:7] == col]
+            start, end = month_days[-1], month_days[0]
+        parts = vat.intervals(history, start, end)
+        result = 0.0
+        for first, last, setting in parts:
+            if len(parts) == 1:
+                amounts = S[col]
+            else:
+                amounts = defaultdict(float)
+                for day in days:
+                    if first <= day <= last:
+                        for k, v in S[day].items():
+                            amounts[k] += v
+            if setting["regime"] not in vat.USN:
+                continue
+            paid = amounts["buyouts_sum"]
+            profit = amounts["for_pay"] - amounts["logistics"] - amounts["cost"] - amounts["ads"] - amounts["storage"]
+            if setting.get("vat_mode"):
+                fees = sum(amounts[k] for k in ("commission", "logistics", "ads", "storage", "acceptance_sum"))
+                result += vat.sale_tax(setting, paid, profit, amounts["cost"], fees)
+            else:
+                result -= float(setting["rate"]) * (paid if setting["regime"] == "УСН доход" else max(0, profit))
+        return result
+
     vals = {}
+    seen.update(d.isoformat()[:7] for d in covered)
     for col in cols:
+        if monthly and col not in seen:
+            vals[col] = dict.fromkeys(n for n, *_ in report_rows)
+            continue
         V = {}
         for n, _, k, sign, _ in report_rows:
             if k == "tax":
-                if tax["regime"] == "УСН доход":
-                    V[n] = -float(tax["rate"]) * V[18]
-                elif tax["regime"] == "УСН доходы-расходы":
-                    p = V[24] + V[26] + V[29]
-                    V[n] = -float(tax["rate"]) * p if p > 0 else 0
-                else:
-                    V[n] = 0.0
+                V[n] = tax_for(col)
             elif callable(k):
                 V[n] = k(V)
             else:
@@ -114,7 +185,8 @@ def compute(c, shop: int, df: date, dt: date, nm_ids=None, *, order_source="funn
                 V[n] = value * sign if value is not None else None
         vals[col] = V
     months = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
-    columns = [{"field": "label", "title": f"ПОКАЗАТЕЛИ ПО ДНЯМ (СНО: {tax['regime']})", "type": "label"}]
+    unit = "МЕСЯЦАМ" if monthly else "ДНЯМ"
+    columns = [{"field": "label", "title": f"ПОКАЗАТЕЛИ ПО {unit} (СНО: {tax['regime']})", "type": "label"}]
     for col in cols:
         if isinstance(col, str):
             columns.append({"field": col, "title": f"{months[int(col[5:]) - 1]}. {col[:4]}", "type": "rowfmt"})
@@ -126,4 +198,4 @@ def compute(c, shop: int, df: date, dt: date, nm_ids=None, *, order_source="funn
         for col in cols:
             row[col if isinstance(col, str) else col.isoformat()] = rounded(vals[col][n], 4 if fmt == "pct" else 2)
         out.append(row)
-    return {"columns": columns, "rows": out, "layout": "sheet", "note": order_note(order_source) + " В этом листе маржа и прибыль — по фактическим продажам; выбор источника заказов меняет ДРР и доли отмен, а не результат продаж."}
+    return {"columns": columns, "rows": out, "layout": "sheet", "note": order_note(order_source) + " Пустая ячейка заказов означает, что исходных данных недостаточно. Дни без записей статистики получают ноль после полной загрузки. В этом листе маржа и прибыль — по фактическим продажам; выбор источника заказов меняет ДРР и доли отмен, а не результат продаж."}

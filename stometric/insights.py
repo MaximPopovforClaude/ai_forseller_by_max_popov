@@ -252,22 +252,27 @@ def build(c, shop: int, day: date | None = None, use_ai: bool | None = None, sta
                   or {}).get("plan") == "ai"
     from .aireport import shop_key
     ws_key = shop_key(c, shop, actor_id)                                                                 
-    text, model = ai_text(f, ws_key) if (use_ai or ws_key) else (None, None)
-                                                                              
-                                                                             
-    _cost_lock(c, shop)
-    if basis != _cost_revision(c, shop):
-        from .materialize import NotReady
-        raise NotReady("Исходные затраты изменились во время разбора. Прежний текст сохранён; новый разбор по старым цифрам не опубликован.")
-    if staff_id:
-        c.execute("""INSERT INTO insights_staff(account_id,day,staff_id,findings,ai_text,ai_model) VALUES (%s,%s,%s,%s,%s,%s)
-                     ON CONFLICT (account_id,day,staff_id) DO UPDATE SET findings=EXCLUDED.findings, ai_text=EXCLUDED.ai_text,
-                       ai_model=EXCLUDED.ai_model, built_at=now()""", (shop, f["day"], staff_id, json.dumps(f, ensure_ascii=False), text, model))
-    else:
-        c.execute("""INSERT INTO insights(account_id,day,findings,ai_text,ai_model) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id,day)
-                     DO UPDATE SET findings=EXCLUDED.findings, ai_text=EXCLUDED.ai_text, ai_model=EXCLUDED.ai_model, built_at=now()""",
-                  (shop, f["day"], json.dumps(f, ensure_ascii=False), text, model))
-    c.commit()
+    from .platform_agents import for_route
+    with for_route(ws_key, c, shop, "insights", "insights", actor_id=actor_id,
+                   target=f'{f["day"]}:{staff_id}', period=date.fromisoformat(str(f["day"]))) as agent:
+        text, model = ai_text(f, ws_key) if (use_ai or ws_key) else (None, None)
+                                                                                  
+                                                                                 
+        _cost_lock(c, shop)
+        if basis != _cost_revision(c, shop):
+            from .materialize import NotReady
+            raise NotReady("Исходные затраты изменились во время разбора. Прежний текст сохранён; новый разбор по старым цифрам не опубликован.")
+        if staff_id:
+            c.execute("""INSERT INTO insights_staff(account_id,day,staff_id,findings,ai_text,ai_model) VALUES (%s,%s,%s,%s,%s,%s)
+                         ON CONFLICT (account_id,day,staff_id) DO UPDATE SET findings=EXCLUDED.findings, ai_text=EXCLUDED.ai_text,
+                           ai_model=EXCLUDED.ai_model, built_at=now()""", (shop, f["day"], staff_id, json.dumps(f, ensure_ascii=False), text, model))
+        else:
+            c.execute("""INSERT INTO insights(account_id,day,findings,ai_text,ai_model) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (account_id,day)
+                         DO UPDATE SET findings=EXCLUDED.findings, ai_text=EXCLUDED.ai_text, ai_model=EXCLUDED.ai_model, built_at=now()""",
+                      (shop, f["day"], json.dumps(f, ensure_ascii=False), text, model))
+        c.commit()
+        if agent:
+            agent.result({"day": str(f["day"]), "ai_text_saved": bool(text)})
     return {"findings": f, "ai_text": text, "ai_model": model, "text": text or template_text(f)}
 
 

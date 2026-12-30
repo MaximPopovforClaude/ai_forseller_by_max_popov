@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import type { Me, Tab, Workspace } from "./api";
 import { Logo } from "./Logo";
 
-export type Page = "tab" | "account" | "calendar" | "members" | "billing" | "referral" | "admin" | "about" | "service_news" | "reviews" | "questions" | "actions" | "cards" | "seo" | "visual" | "ads" | "total" | "kb" | "ai" | "compare" | "balance" | "repricer";
+export type Page = "tab" | "account" | "calendar" | "members" | "billing" | "referral" | "admin" | "about" | "service_news" | "reviews" | "questions" | "actions" | "cards" | "seo" | "visual" | "ads" | "total" | "kb" | "ai" | "compare" | "balance" | "repricer" | "warehouse";
 
 export const navigationGroup = (t: Tab): Tab => ({ ...t, group: t.key === "rnp" ? "Магазин" : t.group === "Version2" ? "Управление" : t.group });
 
@@ -20,10 +20,11 @@ type Props = {
   page: Page; tab: string; onTab: (k: string) => void; onPage: (p: Page) => void;
   theme: "light" | "dark"; onTheme: () => void; onLogout: () => void; onAssistant?: () => void;
   allTabs?: Tab[]; hidden?: string[]; onHidden?: (keys: string[]) => void;
+   catalogOnly?: boolean;
   repricerEnabled?: boolean; compareEnabled?: boolean; balanceEnabled?: boolean; logoutLabel?: string; homeInWork?: boolean;
 };
 
-export function Sidebar({ me, ws, open, onToggle, page, tab, onTab, onPage, theme, onTheme, onLogout, onAssistant, allTabs, hidden = [], onHidden, repricerEnabled = false, compareEnabled = true, balanceEnabled = true, logoutLabel = 'Выйти', homeInWork = true }: Props) {
+export function Sidebar({ catalogOnly = false, me, ws, open, onToggle, page, tab, onTab, onPage, theme, onTheme, onLogout, onAssistant, allTabs, hidden = [], onHidden, repricerEnabled = false, compareEnabled = true, balanceEnabled = true, logoutLabel = 'Выйти', homeInWork = true }: Props) {
   const [q, setQ] = useState("");
   const [edit, setEdit] = useState(false);       // настройка: какие вкладки показывать
   const hide = (keys: string[], on: boolean) => onHidden?.(on ? [...new Set([...hidden, ...keys])] : hidden.filter((k) => !keys.includes(k)));
@@ -81,8 +82,8 @@ export function Sidebar({ me, ws, open, onToggle, page, tab, onTab, onPage, them
           {!!me.news_unread && <span className="side-badge">{me.news_unread}</span>}</button>
         {item("about", "ℹ️", "О сервисе")}
         {me.user.superadmin && item("admin", "🛠", "Админка сервиса")}</>}
-        {open && <button className="side-h side-h-btn" onClick={() => flip("__work")}>{shut.__work ? "▸" : "▾"} Работа с кабинетом</button>}
-        {(!(open && shut.__work) || workSearch) && <>
+        {!catalogOnly && open && <button className="side-h side-h-btn" onClick={() => flip("__work")}>{shut.__work ? "▸" : "▾"} Работа с кабинетом</button>}
+        {!catalogOnly && (!(open && shut.__work) || workSearch) && <>
         {homeInWork && <button className={"side-item" + (page === "tab" && tab === "home" ? " on" : "")} title="Главная" onClick={() => onTab("home")}>
           <span className="ic">🏠</span>{open && <span className="tx">Главная</span>}</button>}
         {item("reviews", "⭐", "Отзывы")}
@@ -91,6 +92,7 @@ export function Sidebar({ me, ws, open, onToggle, page, tab, onTab, onPage, them
         {item("seo", "🔎", "SEO")}
         {item("visual", "🎨", "Визуал")}
         {item("ads", "📢", "Реклама")}
+        {me.tabs.some(t => t.key === "stock_plan") && homeInWork && item("warehouse", "📦", "Склад")}
         {repricerEnabled && item("repricer", "₽", "Репрайсер")}
         {WORK_TABS.filter((item) => me.tabs.some((t) => t.key === item.key)).map((item) => (
           <button key={item.key} className={"side-item" + (page === "tab" && tab === item.key ? " on" : "")}

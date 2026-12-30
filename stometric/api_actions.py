@@ -296,7 +296,7 @@ def reco_build(shop_id: int, nm: int, u=Depends(current_user), c=Depends(conn)):
 
     def run():                                                                                                     
         with db.connect() as c2:
-            reco.build(c2, shop_id, nm, acc["key"])
+            reco.build(c2, shop_id, nm, acc["key"], actor_id=u["id"])
     threading.Thread(target=run, daemon=True).start()
     return {"started": True}
 

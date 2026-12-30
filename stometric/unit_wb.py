@@ -70,7 +70,7 @@ def compute(c, shop: int) -> list[dict]:
         if price and cost is not None:
             k = vat.get(nm, 0.0)
             S = {"orders_sum": price, "orders_sum_spp": p_spp or price, "commission_offer_orders": price * comm, "logistics_orders": log_u or 0,
-                 "cost_orders": cost + mark + oth, "ads_upd": 0, "storage": stor_u or 0, "acceptance_sum": acc_u or 0,
+                 "cost_orders": cost + mark + oth, "purchase_cost": cost, "ads_upd": 0, "storage": stor_u or 0, "acceptance_sum": acc_u or 0,
                  "vat_orders": (p_spp or price) * k, "vat_deduct_orders": (cost + mark + oth) * k,
                  "acquiring_orders": acq_u or 0}
             gross = price - price * comm - (log_u or 0) - (stor_u or 0) - (acc_u or 0) - (acq_u or 0) - cost - mark - oth

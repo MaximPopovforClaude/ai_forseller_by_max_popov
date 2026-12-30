@@ -117,6 +117,24 @@ def by_day(c, shop, f):
     return {"columns": [{"field": k, "title": titles[k][0], "type": titles[k][1]} for k in keep], "rows": out, "chart": chart}
 
 
+def _profit_details(rows, report):
+    """Keep strict cells for downstream arithmetic, with explicit partials for display."""
+    details = {}
+    for col, missing in report.get("profit_gaps", {}).items():
+        info = report.get("profit_coverage", {}).get(col)
+        if not info:
+            info = {"known": 0, "total": None, "value": None, "pct": None,
+                    "reasons": [{"label": label} for label in missing], "examples": []}
+        details[col] = {**info, "period": report["periods"][col]}
+    if not details:
+        return ""
+    for row in rows:
+        if row["row"] in (35, 36):
+            row["order_profit_details"] = details
+    return (" * Прибыль и её доля рассчитаны только по заказам с полными данными. "
+            "Нажмите на сумму, процент или прочерк со звёздочкой, чтобы узнать причину и увидеть примеры артикулов.")
+
+
 def dash5(c, shop, f):
     """5#Дашборд — день/неделя/месяц/прогноз; «вчера» = конец выбранного периода (по умолчанию вчера)."""
     from datetime import date, timedelta
@@ -139,7 +157,17 @@ def dash5(c, shop, f):
     from ..agg import buyout
     note = ("% выкупа — по заказам (выкуплено из заказов 14–42 дня назад): в отчёте реализации WB у магазина нет доставок к покупателю, "
             "эталонная формула по доставкам здесь не работает." if buyout.needed(c, shop) else None)
-    return {"columns": cols, "rows": res["rows"], "layout": "sheet", "note": d5.order_note(f.get("order_source", "funnel")) + (" " + note if note else "")}
+    gaps = res.get("profit_gaps", {})
+    missing = []
+    for col in ("C", "D"):
+        if gaps.get(col):
+            part = res.get("profit_coverage", {}).get(col)
+            count = f" учтено {part['known']} из {part['total']} заказов," if part else ""
+            missing.append(f"{fmt(*P[col])}{count} нужны данные ({', '.join(gaps[col])})")
+    if missing:
+        note = ((note + " ") if note else "") + "Прибыль по заказам. " + ". ".join(missing) + "."
+    note = d5.order_note(f.get("order_source", "funnel")) + (" " + note if note else "")
+    return {"columns": cols, "rows": res["rows"], "layout": "sheet", "note": note + _profit_details(res["rows"], res)}
 
 
 def svod(c, shop, f):
@@ -308,7 +336,7 @@ def svodwb(c, shop, f, *, frozen_day: date | None = None):
 
 
 HOME_ROWS = [                                       
-    ("Заказы, ₽", 7, "money"), ("Заказы, шт", 8, "int"), ("Расход на рекламу, ₽", 23, "money"),
+    ("Заказы из воронки WB до СПП, ₽", 12, "money"), ("Заказы из воронки WB, шт", 13, "int"), ("Расход на рекламу, ₽", 23, "money"),
     ("ДРР от заказов, %", 24, "pct"), ("Оперативная прибыль по заказам (с % выкупа, за минусом налога), ₽", 35, "money"),
     ("Выкупы, шт", 39, "int"), ("Выкупы, ₽ (до СПП)", 38, "money"),
     ("Себестоимость продаж, ₽", 50, "money"),                                                           
@@ -329,7 +357,8 @@ def home(c, shop, f):
     from ..sheets import dash5 as d5
     t = today_msk()
     P = {"today": (t, t), "y": (t - timedelta(days=1), t - timedelta(days=1)), "y2": (t - timedelta(days=2), t - timedelta(days=2))}
-    res = d5.compute(c, shop, t - timedelta(days=1), f.get("nm_ids"), custom=P)
+    nms = f.get("nm_ids") or None
+    res = d5.compute(c, shop, t - timedelta(days=1), nms, custom=P, funnel_first=True, order_source="funnel", daily_profit_details=True)
     V = res["values"]
     rows = []
     bonus = c.execute("""SELECT 1 FROM raw_rows WHERE account_id=%s AND source='ad_upd' AND data->>'paymentType'='Кэшбэк'
@@ -338,21 +367,31 @@ def home(c, shop, f):
     if bonus:                                                                                                                 
         i = next(k for k, x in enumerate(home_rows) if x[1] == 24) + 1
         home_rows[i:i] = [("Из рекламы списано бонусами (Кэшбэк, по УПД — с задержкой WB), ₽", 231, "money")]
+                                                                         
+                                                                              
+    spend = {r["row_date"]: float(r["spend"] or 0) for r in c.execute("""
+        SELECT row_date, sum((nm->>'sum')::numeric) AS spend
+        FROM raw_rows, jsonb_array_elements(CASE WHEN jsonb_typeof(data->'apps')='array' THEN data->'apps' ELSE '[]'::jsonb END) app,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(app->'nms')='array' THEN app->'nms' ELSE '[]'::jsonb END) nm
+        WHERE account_id=%s AND source='ad_stats' AND row_date BETWEEN %s AND %s
+          AND (%s::bigint[] IS NULL OR (nm->>'nmId')::bigint=ANY(%s::bigint[]))
+        GROUP BY row_date""", (shop, P["y2"][0], t, nms, nms))}
     for lab, n, fmt in home_rows:
         val = {k: V[k][n] for k in P}
-        if n == 23:                                                                                                         
-            for k, (a, b) in P.items():
-                r = c.execute("""SELECT sum((nm->>'sum')::numeric) s FROM raw_rows, jsonb_array_elements(CASE WHEN jsonb_typeof(data->'apps')='array' THEN data->'apps' ELSE '[]'::jsonb END) app,
-                                 jsonb_array_elements(CASE WHEN jsonb_typeof(app->'nms')='array' THEN app->'nms' ELSE '[]'::jsonb END) nm WHERE account_id=%s AND source='ad_stats' AND row_date=%s""",
-                              (shop, a)).fetchone()
-                val[k] = float(r["s"] or 0)
-        if n == 231:
-            val = {k: -v for k, v in val.items()}                                                     
-        if n == 24:
-            for k, colname in (("today", "C"), ("y", "D"), ("y2", "F")):
-                o = V[k][7]
-                val[k] = rows[2][colname] / o if o else 0
-        rows.append({"label": lab, "fmt": fmt, "C": val["today"], "D": val["y"], "F": val["y2"]})
+        if n == 23:
+            val = {k: spend.get(day, 0) for k, (day, _) in P.items()}
+        elif n == 231:
+            val = {k: -v for k, v in val.items()}
+        elif n == 24:
+            val = {k: spend.get(day, 0) / V[k][12] if V[k][12] else None for k, (day, _) in P.items()}
+        row = {"label": lab, "fmt": fmt, "C": val["today"], "D": val["y"], "F": val["y2"]}
+        if n == 35 and res.get("profit_gaps"):
+            coverage = res.get("profit_coverage", {})
+            row["gaps"] = [f"{P[k][0]:%d.%m} — {', '.join(names)}"
+                           for k, names in res["profit_gaps"].items() if names and k not in coverage]
+            row["profit_coverage"] = {field: coverage[key] for field, key in
+                                      (("C", "today"), ("D", "y"), ("F", "y2")) if key in coverage}
+        rows.append(row)
     fmtd = lambda d: d.strftime("%d.%m")              
     cols = [{"field": "label", "title": f"Ключевые показатели (СНО: {res['tax']})", "type": "label"},
             {"field": "C", "title": f"Сегодня {fmtd(t)} (неполный)", "type": "rowfmt"},
@@ -366,29 +405,39 @@ TAX_REGIMES = ["УСН доход", "УСН доходы-расходы", "ОС�
 
 def settings(c, shop, f):
     """Настройки магазина: система налогообложения (как лист «СНО»), история изменений — с датой начала действия."""
-    hist = c.execute("SELECT valid_from, regime, rate, vat_rate, vat_deduct_wb, cost_vat FROM tax_settings WHERE account_id=%s ORDER BY valid_from DESC",
-                     (shop,)).fetchall()
+    from .. import vat
+    hist = c.execute("SELECT * FROM tax_settings WHERE account_id=%s ORDER BY valid_from DESC", (shop,)).fetchall()
     acc = c.execute("SELECT name, title, marketplace FROM accounts WHERE id=%s", (shop,)).fetchone()
     cols = [{"field": "valid_from", "title": "Действует с", "type": "date"}, {"field": "regime", "title": "Система налогообложения", "type": "text"},
             {"field": "rate", "title": "Налоговая ставка", "type": "share"}, {"field": "vat_rate", "title": "Ставка НДС", "type": "share"},
-            {"field": "vat_deduct_wb", "title": "НДС к вычету Wildberries", "type": "share"},
-            {"field": "cost_vat", "title": "Себестоимость с НДС (к вычету)", "type": "text"}]
-    cur = hist[0] if hist else {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0, "cost_vat": False}
-    hist = [{**h, "cost_vat": "да" if h["cost_vat"] else "нет"} for h in hist]
-    return {"columns": cols, "rows": hist, "form": "tax", "current": cur, "regimes": TAX_REGIMES, "shop": acc}
+            {"field": "vat_deduct_wb", "title": "Вычет WB", "type": "share"},
+            {"field": "cost_vat", "title": "Закупка с НДС", "type": "text"}]
+    if acc["marketplace"] == "wb":
+        cols.extend([{"field": "vat_mode", "title": "Учёт НДС", "type": "text"},
+                     {"field": "purchase_vat_rate", "title": "Ставка НДС закупки к вычету", "type": "share"}])
+    keys = [col["field"] for col in cols]
+    cur = next((h for h in hist if str(h["valid_from"]) <= today_msk().isoformat()), vat.EMPTY)
+    rows = [{**{k: h.get(k) for k in keys}, "cost_vat": "да" if h["cost_vat"] else "нет",
+             "vat_mode": vat.MODES.get(h.get("vat_mode"), "Прежний расчёт")} for h in hist]
+    return {"columns": cols, "rows": rows, "form": "tax", "current": {k: cur.get(k) for k in keys},
+            "regimes": TAX_REGIMES, "shop": acc}
 
 
 PNL_ADS = [["deduct", "по удержаниям WB (отчёт реализации) + оплата со счёта"], ["fact", "по факту открутки (списания по кампаниям)"]]
 
 
-def _pnl_real(c, shop, monthly, f=None):
+def _pnl_real(c, shop, monthly, f=None, *, comparison=False):
     from datetime import date as _date
     from ..sheets import pnl_real
     mode = "deduct"
     if f and f.get("user_id"):
         r = c.execute("SELECT value FROM user_prefs WHERE user_id=%s AND shop_id=%s AND key='pnl_ads'", (f["user_id"], shop)).fetchone()
         mode = ((r and r["value"]) or {}).get("mode") or "deduct"
-    res = pnl_real.compute(c, shop, weeks=14 if monthly else 60, monthly=monthly, ads_mode=mode)                                          
+    if comparison:
+        res = pnl_real.compute(c, shop, weeks=f.get("months", 12), monthly=True, ads_mode=mode,
+                               comparison=True, scenario=f.get("scenario"))
+    else:
+        res = pnl_real.compute(c, shop, weeks=14 if monthly else 60, monthly=monthly, ads_mode=mode)
     cols = [{"field": "label", "title": f"P&L по отчёту реализации (СНО: {res['tax']})", "type": "label"}]
     cols += [{"field": y, "title": t, "type": "rowfmt"} for y, t in res.get("years", [])]
     for p in res["periods"]:
@@ -398,8 +447,59 @@ def _pnl_real(c, shop, monthly, f=None):
             d = _date.fromisoformat(p)
             t = f"{d:%d.%m}–{(d + timedelta(days=6)):%d.%m}"
         cols.append({"field": p, "title": t, "type": "rowfmt"})
-    return {"columns": cols, "rows": res["rows"], "layout": "sheet",
-            "switch": {"key": "pnl_ads", "title": "Реклама", "value": mode, "options": PNL_ADS}}
+    table = {"columns": cols, "rows": res["rows"], "layout": "sheet",
+             "switch": {"key": "pnl_ads", "title": "Реклама", "value": mode, "options": PNL_ADS}}
+    if comparison:
+        from .. import vat
+        scenario = f.get("scenario")
+        cols[0]["title"] = "PnL по месяцам · сравнение СНО"
+        note = ("Весь магазин. Месяцы отсчитываются от последнего отчёта WB. "
+                "Итог включает только полученные отчёты. Пустая ячейка означает отсутствие данных. "
+                "Учитывается СНО на конец отчётной недели. Налоги показаны со знаком расхода.")
+        if scenario:
+            note += (" Альтернативная СНО действует весь период, для НДФЛ учитываются недели с начала года. "
+                     "Сравнение не меняет настройки магазина.")
+            pairs = []
+            for col in cols[1:]:
+                pairs.extend([dict(col, group=col["title"], title="Текущая СНО"),
+                              dict(col, group="", field="alt_" + col["field"], title="Альтернативная СНО")])
+            cols[1:] = pairs
+        table.update(regimes=TAX_REGIMES, note=note)
+        if not res["periods"]:
+            table["rows"] = [{"label": "Нет отчётов реализации для сравнения", "fmt": "h"}]
+        else:
+            labels = ["Текущая СНО · " + " / ".join(res["tax_labels"])]
+            if scenario:
+                labels.append("Альтернативная СНО · " + vat.description(scenario))
+            table["note"] += " " + ". ".join(labels) + "."
+            table["rows"] = _comparison_rows(res, labels)
+    return table
+
+
+def _comparison_rows(res, labels):
+    fields = ["total", *res["periods"]]
+    rows = [dict(r, label="НАЛОГ, руб") if r.get("row") == 53 else dict(r) for r in res["rows"]]
+    headings = [{"row": None, "label": title, "fmt": "h"} for title in labels]
+    if "scenario" not in res:
+        return headings + rows
+                                                                                 
+                                                                         
+    for row, other in zip(rows, res["scenario"]["rows"], strict=True):
+        if row["fmt"] != "h":
+            row.update({"alt_" + p: other[p] for p in fields})
+    entries = {row["row"]: row for row in rows}
+    profit = entries[57]
+    summary = [dict(entries[53], row=-53, label="Налоги, ₽"),
+               dict(profit, row=-58, label="Прибыль после налога, ₽"),
+               {"row": -57, "label": "Изменение прибыли после налога, ₽", "fmt": "money",
+                **{"alt_" + p: profit["alt_" + p] - profit[p] if profit[p] is not None else None
+                   for p in fields}}]
+    return headings + summary + rows
+
+
+def pnl_tax_compare(c, shop, f):
+    """Два расчёта одной реализации WB без записи настроек СНО."""
+    return _pnl_real(c, shop, True, f, comparison=True)
 
 
 def pnl_real_week(c, shop, f):
@@ -440,12 +540,12 @@ def abc(c, shop, f):
     import calendar
     end = min(f["date_to"], today_msk())
     beg = (end.replace(day=1) - timedelta(days=95)).replace(day=1)
-    rows = nm_day.cached(c, shop, beg, end)
+    rows = nm_day.cached(c, shop, beg, end, abc_only=True)
     months = sorted({r["year_month"] for r in rows}, reverse=True)[:4]
     S = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
     for r in rows:
         if r["year_month"] in months:
-            for k in ("profit", "margin", "for_pay", "buyouts"):
+            for k in ("profit", "margin", "for_pay"):
                 S[r["year_month"]][k][r["nm_id"]] += float(r.get(k) or 0)
     nom = {r["nm_id"]: r["vendor_code"] for r in c.execute("SELECT nm_id, vendor_code FROM nomenclature WHERE account_id=%s", (shop,))}
     res = defaultdict(dict)
@@ -493,18 +593,42 @@ def dash_nm(c, shop, f):
 
 def dash_nm_days(c, shop, f):
     """Self-hosted application component."""
+    return _article_periods(c, shop, f, monthly=False)
+
+
+def dash_nm_months(c, shop, f):
+    """Те же показатели выбранных артикулов по месяцам внутри выбранного периода."""
+    return _article_periods(c, shop, f, monthly=True)
+
+
+def _article_periods(c, shop, f, *, monthly):
     from ..sheets import dash5 as d5
     if not f.get("nm_ids"):
         return {"columns": [{"field": "msg", "title": "Выберите артикул", "type": "text"}],
                 "rows": [{"msg": "Введите артикул(ы) WB в поле «Артикулы WB через запятую» вверху страницы"}]}
     y = min(f["date_to"], today_msk() - timedelta(days=1))
-    days = [y - timedelta(days=i) for i in range(30)]
-    P = {f"d{i}": (d, d) for i, d in enumerate(days)}
-    res = d5.compute(c, shop, y, f.get("nm_ids"), custom=P, funnel_first=True, order_source=f.get("order_source", "funnel"))
+    if monthly:
+        P = {}
+        last = y
+        while last >= f["date_from"]:
+            first = last.replace(day=1)
+            P[first.isoformat()[:7]] = (max(first, f["date_from"]), last)
+            last = first - timedelta(days=1)
+        if not P:
+            return {"columns": [{"field": "msg", "title": "Период", "type": "text"}],
+                    "rows": [{"msg": "Выберите хотя бы один завершённый день."}]}
+    else:
+        days = [y - timedelta(days=i) for i in range(30)]
+        P = {f"d{i}": (d, d) for i, d in enumerate(days)}
+    order_source = f.get("order_source", "funnel")
+    res = d5.compute(c, shop, y, f.get("nm_ids"), custom=P, funnel_first=True, order_source=order_source,
+                     daily_profit_details=not monthly and order_source == "funnel",
+                     monthly=monthly)
     V = res["values"]
     wd = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
     cols = [{"field": "label", "title": f"ПОКАЗАТЕЛИ (СНО: {res['tax']})", "type": "label"}]
-    cols += [{"field": k, "title": f"{d:%d.%m} {wd[d.weekday()]}", "type": "rowfmt"} for k, (d, _) in P.items()]
+    cols += [{"field": k, "title": f"{d:%m.%Y}" if monthly else f"{d:%d.%m} {wd[d.weekday()]}",
+              "type": "rowfmt"} for k, (d, _) in P.items()]
     rows = []
     for n, lab, fmt, fn in d5.dashboard_rows(f.get("order_source", "funnel")):
         row = {"row": n, "label": lab, "fmt": fmt}
@@ -512,7 +636,9 @@ def dash_nm_days(c, shop, f):
             for k in P:
                 row[k] = d5.rounded(V[k][n], 4 if fmt == "pct" else 2)
         rows.append(row)
-    return {"columns": cols, "rows": rows, "layout": "sheet", "note": d5.order_note(f.get("order_source", "funnel"))}
+    return {"columns": cols, "rows": rows, "layout": "sheet",
+            "note": (f"Завершённые дни с {f['date_from']:%d.%m.%Y} по {y:%d.%m.%Y}. " if monthly else "")
+                    + d5.order_note(order_source) + _profit_details(rows, res)}
 
 
 def no_cost(c, shop, f):
@@ -613,10 +739,35 @@ def stock_plan(c, shop, f):
     return {"columns": cols, "rows": sorted(out, key=lambda r: (r["days_left"] is None, r["days_left"] or 0))}
 
 
+def by_months(c, shop, f):
+    """Итоги месяца из 4#ДашбордПоДням без промежуточных дневных колонок."""
+    from ..sheets import by_days as bd
+    res = bd.compute(c, shop, f["date_from"], f["date_to"], f.get("nm_ids"),
+                     order_source=f.get("order_source", "funnel"), monthly=True)
+    res["note"] = "В каждом месяце учтены только даты выбранного периода. " + res["note"]
+    return res
+
+
 def by_days(c, shop, f):
     """4#ДашбордПоДням — показатели по дням за выбранный период (итог месяца — отдельной колонкой)."""
     from ..sheets import by_days as bd
-    return bd.compute(c, shop, f["date_from"], f["date_to"], f.get("nm_ids"), order_source=f.get("order_source", "funnel"))
+    res = bd.compute(c, shop, f["date_from"], f["date_to"], f.get("nm_ids"), order_source=f.get("order_source", "funnel"))
+    if f.get("total_order_profit"):
+        from ..sheets import dash5
+        days = [date.fromisoformat(col["field"]) for col in res["columns"] if len(col["field"]) == 10]
+        windows = {day.isoformat(): (day, day) for day in days}
+        if windows:
+            result = dash5.compute(c, shop, f["date_to"], f.get("nm_ids"), custom=windows, funnel_first=True,
+                                   daily_profit_details=True)
+            res["order_profit"] = {k: dash5.rounded(v[35], 2) for k, v in result["values"].items()}
+            res["order_breakdown"] = result.get("order_breakdown", {})
+                                                                                                         
+            res["order_profit_gaps"] = {
+                day: {**{k: result["profit_coverage"].get(day, {}).get(k) for k in ("value", "known", "total")},
+                      "reasons": reasons}
+                for day, reasons in result["profit_gaps"].items()
+            }
+    return res
 
 
 def ads_conv_week(c, shop, f):

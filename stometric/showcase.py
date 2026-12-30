@@ -122,6 +122,12 @@ def save(c, tg: dict, prices: dict) -> dict:
                        seller_price=EXCLUDED.seller_price, spp=EXCLUDED.spp, checked_at=now(),
                        changed_at=CASE WHEN %s THEN now() ELSE wb_showcase.changed_at END""",
                   (a, nm, basic, price, sp, spp, changed))
+        if sp and sp > 0 and price > 0:
+            c.execute("""INSERT INTO wb_showcase_hours(account_id,nm_id,hour_msk,checked_at,price,seller_price)
+                VALUES (%s,%s,date_trunc('hour',now() AT TIME ZONE 'Europe/Moscow'),now(),%s,%s)
+                ON CONFLICT (account_id,hour_msk,nm_id) DO UPDATE SET
+                    checked_at=EXCLUDED.checked_at, price=EXCLUDED.price, seller_price=EXCLUDED.seller_price
+                WHERE wb_showcase_hours.checked_at <= EXCLUDED.checked_at""", (a, nm, price, sp))
         if not changed:
             continue
         n["changed"] += 1

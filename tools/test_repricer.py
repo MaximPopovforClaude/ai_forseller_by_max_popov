@@ -1,4 +1,5 @@
 """Repricer acceptance on synthetic inputs. No marketplace credentials or live price changes."""
+from decimal import Decimal
 import json
 import os
 import re
@@ -130,6 +131,93 @@ class Ledger(unittest.TestCase):
 
     def consent(self,p):
         return api.Consent(nonce=p['nonce'],quote=self.q,nm=101,confirmed=True,base=1000,new_base=750,discount=10,ack=True,typed_price=675)
+
+    def test_manual_guard_and_confirmed_send(self):
+        c = self.c
+        request = lambda target: ex.manual_preview(c,77,5,101,Decimal(target),1000,10)
+        with self.assertRaisesRegex(actions.ActionDenied, "Нет подтверждённой себестоимости"):
+            request('800')
+        c.raw("INSERT INTO cost_price(account_id,nm_id,valid_from,cost) VALUES(77,101,current_date-1,650);")
+        with self.assertRaisesRegex(actions.ActionDenied, 'ниже себестоимости.*больше 30%'):
+            request('620')
+        with self.assertRaisesRegex(actions.ActionDenied, 'ниже себестоимости'):
+            request('640')
+        c.raw("UPDATE cost_price SET cost=630;")
+        with self.assertRaisesRegex(actions.ActionDenied, 'больше 30%'):
+            request('629.99')
+                                                                          
+        c.raw("DELETE FROM repricer_items; DELETE FROM repricer_campaigns;")
+        p = request('630')
+        self.assertEqual(p['new_base'],700)
+        self.assertEqual(p['new_seller'],630)
+        self.assertTrue(p['type_price'])
+        consent = api.Consent(nonce=p['nonce'],quote=p['quote'],nm=101,confirmed=True,base=1000,
+                              new_base=700,discount=10,ack=True,typed_price=630)
+        with patch('stometric.actions._write_token',return_value='fixture'), patch('stometric.actions.split',return_value=False), patch(
+            'stometric.actions.write_info',return_value={'scopes':['Цены и скидки']}),patch('stometric.wb.WB._wait_slot'),patch(
+            'stometric.actions.httpx.request') as send:
+            c.raw("UPDATE cost_price SET cost=631;")
+            with self.assertRaisesRegex(actions.ActionDenied, 'себестоимости'):
+                ex.submit(c,77,5,consent)
+            c.raw("UPDATE cost_price SET cost=630;")
+            with self.assertRaises(actions.ActionDenied):
+                ex.submit(c,77,5,consent.model_copy(update={'ack':False}))
+            with patch('stometric.repricer_prices.live',return_value=(1100,10,990)), self.assertRaises(actions.ActionDenied):
+                ex.submit(c,77,5,consent)
+            send.assert_not_called()
+            send.return_value.status_code=200; send.return_value.content=b'fixture'
+            send.return_value.json.return_value={'data':{'id':83},'error':False}
+            self.assertEqual(ex.submit(c,77,5,consent),{'status':'sent','wb_id':83})
+            with self.assertRaises(actions.ActionDenied):
+                ex.submit(c,77,5,consent)
+            self.assertEqual(send.call_count,1)
+
+    def test_manual_rounding_scope_and_drop_threshold(self):
+        c=self.c
+        c.raw("INSERT INTO cost_price(account_id,nm_id,valid_from,cost) VALUES(77,101,current_date-1,450);")
+        with self.assertRaisesRegex(actions.ActionDenied, 'больше 30%'):
+            ex.manual_preview(c,77,5,101,Decimal('629'),1000,10)
+        c.raw("UPDATE cost_price SET cost=720.20;")
+        with self.assertRaisesRegex(actions.ActionDenied, 'ниже себестоимости'):
+            ex.manual_preview(c,77,5,101,Decimal('720.30'),1000,10)
+        with self.assertRaises(actions.ActionDenied):
+            ex.manual_preview(c,77,6,101,Decimal('800'),1000,10)
+        p=ex.manual_preview(c,77,5,101,Decimal('800'),1000,10)
+        with self.assertRaises(actions.ActionDenied):
+            ex.quote(c,77,p['quote'],6)
+        c.raw("INSERT INTO shop_exclusions(account_id,kind,value) VALUES(77,'nm','101');")
+        with self.assertRaises(actions.ActionDenied):
+            ex.quote(c,77,p['quote'],5)
+        with self.assertRaises(actions.ActionDenied):
+            ex.manual_preview(c,77,5,101,Decimal('800'),1000,10)
+
+    def test_club_price_all_sizes_latest_day(self):
+        from stometric.manager import club_prices
+        self.c.raw("""INSERT INTO prices_snap(account_id,snap_at,nm_id,size_id,discounted_price,club_discounted_price,data)
+            SELECT 77,now()-age,nm,size,1000,club,'{"currencyIsoCode4217":"RUB"}' FROM (VALUES
+               (101,1,950,interval '1 hour'),(101,2,950,interval '1 hour'),(101,1,800,interval '2 hours'),
+               (102,1,950,interval '1 hour'),(102,2,900,interval '1 hour'),(103,1,null,interval '1 hour'),
+               (104,1,950,interval '2 days')) i(nm,size,club,age);""")
+        self.assertEqual(club_prices(self.c,77), {101:{'nm_id':101,'seller':1000,'club':950}})
+
+    def test_filtered_download_and_news(self):
+        from stometric import api_manager
+        from csv import reader
+        from io import StringIO
+        row=dict(nm_id=101,vendor_code='syrup',draft=630,base_price=1000,new_base=700,discount=10,
+                 calc_price=630,margin_online=100,margin_calc=5)
+        lab={'rows':[row,{**row,'nm_id':102,'vendor_code':'candle'}]}
+        with patch.object(api_manager.manager,'price_lab',return_value=lab):
+            export=api_manager._drafts_csv(self.c,77,{101})
+            cells=list(reader(StringIO(export.body.decode('utf-8-sig')),delimiter=';'))
+            self.assertEqual(len(cells),2)
+            self.assertEqual(cells[1][:2],['101','syrup'])
+            empty=api_manager._drafts_csv(self.c,77,set())
+            self.assertEqual(len(empty.body.decode('utf-8-sig').splitlines()),1)
+        news=next(MIG.glob('198_*')).read_text()
+        self.c.raw(news)
+        self.c.raw(news)
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM service_news WHERE tabs=ARRAY['mgr_prices']").fetchone()['n'],0)
 
     def test_confirmed_once_and_duplicate(self):
         p=ex.preview(self.c,77,5,self.q)

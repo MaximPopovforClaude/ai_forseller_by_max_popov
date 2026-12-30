@@ -7,9 +7,9 @@ const store=new Map([['entry_view','detail'],['entry_split',JSON.stringify({ad:t
 global.localStorage={getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,v)};
 const days=['2026-11-12','2026-11-11'];
 const old={views:100,clicks:100,orders:10,carts:20,ctr:.01,conv_cart:.2,conv_order:.5,cr_cart:.2,cr_order:.5,ad_views:100,org_views:100,ad_orders:10,org_orders:2,ad_ctr:.01,org_ctr:1,ad_cr_cart:.25,org_cr_cart:.2,ad_cr_order:.4,org_cr_order:.5,ad_cro:.1,org_cro:.1};
-const current={...old,views:400,clicks:800,orders:6,ctr:.04,cr_cart:.14,cr_order:.1,ad_views:400,org_views:400,ad_orders:6,org_orders:0,ad_ctr:0,org_ctr:0,ad_cr_cart:.5,org_cr_cart:.1,ad_cr_order:.2,org_cr_order:null,ad_cro:.1,org_cro:null};
+const current={...old,views:800,clicks:800,orders:6,ctr:.04,cr_cart:.14,cr_order:.1,ad_views:400,org_views:400,ad_orders:6,org_orders:0,ad_ctr:0,org_ctr:0,ad_cr_cart:.5,org_cr_cart:.1,ad_cr_order:.2,org_cr_order:null,ad_cro:.1,org_cro:null};
 const periodCells={[days[0]]:current,[days[1]]:old,all:current};
-const point=(point,a,b)=>({point,section:'Поиск',cells:{[days[0]]:{...current,clicks:a},[days[1]]:{...old,clicks:b}}});
+const point=(point,a,b)=>({point,section:'Поиск',cells:{[days[0]]:{...current,views:a,clicks:a},[days[1]]:{...old,views:b,clicks:b}}});
 const detail={reports:[],periods:days.map((d,i)=>({id:d,d_from:d,d_to:d,n_days:i?1:2})),
  points:[point('Порог',800,100),point('Меньше порога',799.98,100),point('Ноль',900,0),point('Нет прошлого',900,null),point('Снижение',100,900),
  point('Ровно минус 30',140,100),point('Больше минус 30',139.998,100),point('Падение до нуля',0,100),point('Одна штука',0,1)],
@@ -88,6 +88,26 @@ async function changeDrop(value){await act(()=>props(dropInput()).onChange({targ
 const {EntryPoints}=load('EntryPoints');
 async function mount(p={}){await act(()=>root.render(h(EntryPoints,{shop:7,nm:'',...p})))}
 (async()=>{try{
+ detail.can_edit=true;
+ await mount();
+ await click('Заменить отчёт за день');
+ const dateInput=nodes().find(n=>props(n).type==='date');
+ const picker=()=>nodes().find(n=>props(n).type==='file' && !props(n).multiple);
+ await act(()=>props(dateInput).onChange({target:{value:'2026-12-09'}}));
+ let uploads=0, confirmUpload=false;
+ global.confirm=()=>confirmUpload;
+ global.fetch=async (url, opts)=>{
+   assert.equal(url, '/api/shops/7/entry_points?name=correct.xlsx&expected_day=2026-12-09');
+   assert.equal(opts.method,'POST');
+   uploads++;
+   return uploads===1 ? {ok:false,json:async()=>({detail:'Период в файле другой'})}
+     : {ok:true,json:async()=>({d_from:'2026-12-09',d_to:'2026-12-09',rows:3,articles:2,replaced:true})};
+ };
+ const choose=()=>act(()=>props(picker()).onChange({target:{files:[{name:'correct.xlsx'}],value:'correct.xlsx'}}));
+ await choose();assert.equal(uploads,0);
+ confirmUpload=true; await choose();assert.match(box.textContent,/Период в файле другой/);
+ await choose();assert.match(box.textContent,/Отчёт заменён за 09.12/);
+ assert.equal(uploads,2);
  await mount();assert.equal(props(input()).value,'300');assert.equal(props(toggle()).checked,true);
  assert.equal(props(dropInput()).value,'30');assert.equal(props(dropToggle()).checked,true);
  assert.equal(drops(row('Ровно минус 30')).length,0);assert.equal(drops(row('Больше минус 30')).length,1);
@@ -108,7 +128,7 @@ async function mount(p={}){await act(()=>root.render(h(EntryPoints,{shop:7,nm:''
  await change('');assert.equal(cells().length,0);assert.ok(nodes().some(n=>props(n).role==='alert'));assert.equal(store.get('entry_growth_threshold'),'500');
  await change('300');await click('CTR');assert.equal(cells(row('Порог')).length,2,'relative CTR growth is compared separately');
  assert.ok(cells(row('Порог')).some(n=>props(n).title.includes('+300')));
- await click('Показы');await click('Добавления в корзину');await click('Заказы');
+ await click('Переходы в карточку');await click('Добавления в корзину');await click('Заказы');
  let heads=()=>nodes().filter(n=>n.tagName==='TH'&&(props(n).className||'').includes('rnp-month'));
  assert.deepEqual(heads().map(n=>props(n).colSpan),[10,5],'five metrics, deltas only in newer period');
  const dividers=()=>{
@@ -120,7 +140,7 @@ async function mount(p={}){await act(()=>root.render(h(EntryPoints,{shop:7,nm:''
  dividers();await mount({hideChg:true});dividers();assert.deepEqual(heads().map(n=>props(n).colSpan),[5,5]);await mount();dividers();
  assert.equal(row('Порог').childNodes.filter(n=>n.tagName==='TD').length,17,'label columns and all five values/deltas');
  await click('Конверсия в корзину');assert.deepEqual(heads().map(n=>props(n).colSpan),[10,5],'sixth replaces oldest, limit five');
- for(const s of ['CTR','Показы','Добавления в корзину','Заказы'])await click(s);
+ for(const s of ['CTR','Переходы в карточку','Добавления в корзину','Заказы'])await click(s);
  await click('Конверсия в корзину');assert.deepEqual(heads().map(n=>props(n).colSpan),[2,1],'at least one metric');
  await click('Источники трафика по дням');assert.ok(cells().length);assert.ok(cells(row('↳ из них реклама')).length);
  assert.ok(gradients().length,'sources preserve gradient together with nowrap');

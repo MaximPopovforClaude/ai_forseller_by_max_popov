@@ -257,7 +257,7 @@ def enqueue(c,shop,pid,uid,revision,model,cover,target,cap,source=None,*,prepare
     c.execute("""UPDATE vis_video_projects SET created_by=%s,target=%s,model=%s,cover_seconds=%s,credit_limit=%s,
                  direct_render=%s,total_seconds=%s,reserved=0,source_file=coalesce(source_file,%s),state=%s,problem=NULL,stage='В очереди',
                  brief=%s,scenes=%s,clips=%s,funnel=%s,main_file=%s,final_file=%s,revision=revision+1 WHERE project_id=%s""",
-              (uid,target,model,cover,cap,direct,total,source,'preparing' if prepare else 'running',None if row['cover_seconds']!=cover else row['brief'],
+              (uid,target,model,cover,cap,direct,total,source,'preparing' if prepare else 'running',None if row['cover_seconds']!=cover and row.get('analysis') else row['brief'],
                json.dumps(scenes), json.dumps({} if changed else row['clips']),
                None if changed or not row['funnel'] else json.dumps(row['funnel']),None if changed else row['main_file'],None if changed else row['final_file'],pid))
 
@@ -297,6 +297,20 @@ def access(c,shop,uid):
     return route['key']
 
 
+def _agent_run(key, shop, row, stage, role):
+    from contextlib import nullcontext
+    from .aireport import SUBSCRIPTION
+
+    if key != SUBSCRIPTION:
+        return nullcontext()
+    from .platform_agents import execution
+
+    project_id, revision = row['project_id'], row['revision']
+    return execution(shop, role, 'product_video', actor_id=row['created_by'], lane='interactive',
+                     reference=f'{project_id}:{revision}:{stage}',
+                     subject={'project_id':project_id, 'revision':revision, 'stage':stage})
+
+
 def clip_params(c,client,row,model,seconds,prompt,first,is_cover):
     config = params(model,seconds)
     cached = row.get('cover_media') or {}
@@ -313,6 +327,8 @@ def clip_params(c,client,row,model,seconds,prompt,first,is_cover):
             c.commit()
             if not updated:
                 raise VisualError('Обложка или проект изменились. Обнови данные.')
+    if is_cover and prompt==row.get("script_notes"):
+        prompt = "Оживи первый кадр. Используй только вступление из ТЗ полного ролика. Остальные сцены будут сняты отдельно.\n"+prompt
     config.update(prompt=(prompt[:4700]+' '+GUARD),medias=[{'role':'start_image','value':mid}])
     return config
 
@@ -366,9 +382,21 @@ def render_clip(c,shop,pid,row,index,seconds,prompt,first,root):
 
 
 def process(c,shop,pid):
+    from .aireport import SUBSCRIPTION
+
     row = get(c,pid)
     if not row or row['state'] not in ('running','preparing'):
         return
+                                                                         
+                                                                          
+    unconfirmed_legacy = (
+        (row['stage'] == 'Анализ обложки и ТЗ' and not row['brief'])
+        or (row['stage'] == 'Цели и воронка основной части'
+            and not row.get('funnel') and not row.get('script_notes'))
+        or (row['stage'] == 'ТЗ по сценам основной части' and not row['scenes'])
+    )
+    if unconfirmed_legacy:
+        raise VisualError('Предыдущий вызов ИИ не подтверждён сохранённым результатом. Автоматического повтора нет.')
     uid = row['created_by']
     key = access(c,shop,uid)
     p = visual.project(c,shop,pid)
@@ -385,11 +413,15 @@ def process(c,shop,pid):
         row['source_file'] = fid
     first = Path(visual.file_path(c,shop,row['source_file'])['path'])
     if not row['brief']:
-        checkpoint(c,pid,stage='Анализ обложки и ТЗ')
-        answer = visual_ai._ask(key,COVER_PROMPT+GUARD+f" Длительность {row['cover_seconds']} с.\n"+
-                                visual_ai._head(c,shop,p),[str(first)])
-        brief = text_field(answer.get('brief'),'ТЗ обложки')
-        checkpoint(c,pid,analysis=text_field(answer.get('analysis'),'Анализ'),brief=brief)
+        checkpoint(c,pid,stage='Готовлю анализ обложки и ТЗ' if key == SUBSCRIPTION else 'Анализ обложки и ТЗ')
+        context = visual_ai._head(c,shop,p)
+        c.commit()
+        with _agent_run(key, shop, row, 'cover', 'visual') as run:
+            answer = visual_ai._ask(key,COVER_PROMPT+GUARD+f" Длительность {row['cover_seconds']} с.\n"+context,[str(first)])
+            brief = text_field(answer.get('brief'),'ТЗ обложки')
+            checkpoint(c,pid,analysis=text_field(answer.get('analysis'),'Анализ'),brief=brief)
+            if run:
+                run.result({'project_id':pid, 'stage':'cover'})
     if row['target']>1 and not row.get('direct_render') and (row['state']=='preparing' or not row['brief']):
         row = get(c,pid)
         access(c,shop,uid)
@@ -408,7 +440,7 @@ def process(c,shop,pid):
         cover = render_clip(c,shop,pid,row,0,row['cover_seconds'],row['brief'],first,root)
     if row['target']>=3 and not row['scenes']:
         key = access(c,shop,uid)
-        checkpoint(c,pid,stage='Цели и воронка основной части')
+        checkpoint(c,pid,stage='Готовлю цели и воронку основной части' if key == SUBSCRIPTION else 'Цели и воронка основной части')
         with TemporaryDirectory(dir=root) as temp:
             last = Path(temp)/'last.png'
             media.last_frame(cover,row['cover_seconds'],last)
@@ -425,25 +457,35 @@ def process(c,shop,pid):
                 context += "\nОбязательное ТЗ пользователя на основную часть:\n"+row['script_notes']
             if row.get('total_seconds'):
                 context += "\nДлительность каждой из пяти сцен по порядку: "+str(scene_times(row['cover_seconds'],row['total_seconds']))
+            c.commit()
             funnel = row.get('funnel')
-            if not funnel:
-                result = visual_ai._ask(key,'Спланируй воронку видео после готовой обложки. Верни JSON с полем goals: '
-                    'пять коротких целей в порядке показа, от интереса до решения о покупке. Для каждой цели опиши, '
-                    'какой вопрос покупателя о товаре она закрывает. '+GUARD+'\n'+context,files)
-                goals = result.get('goals')
-                if not isinstance(goals,list) or len(goals)!=5:
-                    raise VisualError('Не удалось получить пять целей основной части.')
-                funnel = [text_field(g,'Цель') for g in goals]
-                checkpoint(c,pid,funnel=funnel)
-            checkpoint(c,pid,stage='ТЗ по сценам основной части')
-            context += '\nПоследовательность целей: '+json.dumps(funnel,ensure_ascii=False)
-            answer = visual_ai._ask(key,SCRIPT_PROMPT+GUARD+'\n'+context,files)
-        items = answer.get('scenes')
-        if row.get('total_seconds') and isinstance(items,list) and len(items)==5 and all(isinstance(s,dict) for s in items):
-            items = [{**s,"seconds":n} for s,n in zip(items,scene_times(row["cover_seconds"],row["total_seconds"]))]
-        scenes = validate_scenes(items,row['cover_seconds'])
-        check_references(c,shop,pid,scenes)
-        checkpoint(c,pid,scenes=scenes)
+            if not funnel and not row.get('script_notes'):
+                with _agent_run(key, shop, row, 'funnel', 'funnel') as run:
+                    result = visual_ai._ask(key,'Спланируй воронку видео после готовой обложки. Верни JSON с полем goals: '
+                        'пять коротких целей в порядке показа, от интереса до решения о покупке. Для каждой цели опиши, '
+                        'какой вопрос покупателя о товаре она закрывает. '+GUARD+'\n'+context,files)
+                    goals = result.get('goals')
+                    if not isinstance(goals,list) or len(goals)!=5:
+                        raise VisualError('Не удалось получить пять целей основной части.')
+                    funnel = [text_field(g,'Цель') for g in goals]
+                    checkpoint(c,pid,funnel=funnel)
+                    if run:
+                        run.result({'project_id':pid, 'stage':'funnel'})
+            checkpoint(c,pid,stage='Готовлю ТЗ по сценам основной части' if key == SUBSCRIPTION else 'ТЗ по сценам основной части')
+            if funnel:
+                context += '\nПоследовательность целей: '+json.dumps(funnel,ensure_ascii=False)
+            elif row.get('script_notes'):
+                context += '\nРазложи готовое ТЗ по сценам для рендера. Сохрани последовательность, содержание и надписи пользователя.'
+            with _agent_run(key, shop, row, 'script', 'visual') as run:
+                answer = visual_ai._ask(key,SCRIPT_PROMPT+GUARD+'\n'+context,files)
+                items = answer.get('scenes')
+                if row.get('total_seconds') and isinstance(items,list) and len(items)==5 and all(isinstance(s,dict) for s in items):
+                    items = [{**s,"seconds":n} for s,n in zip(items,scene_times(row["cover_seconds"],row["total_seconds"]))]
+                scenes = validate_scenes(items,row['cover_seconds'])
+                check_references(c,shop,pid,scenes)
+                checkpoint(c,pid,scenes=scenes)
+                if run:
+                    run.result({'project_id':pid, 'stage':'script'})
     if row['target']==4 and (not row['main_file'] or not row['final_file']):
         row = get(c,pid)
         paths = [cover]
@@ -480,6 +522,7 @@ def assemble(c,pid,row,root,paths):
 
 
 def worker(shop,pid):
+    from .platform_agents import AgentAlreadyStarted
     with db.connect() as c:
         c.execute("SELECT pg_advisory_lock(91310,%s)",(pid,))
         try:
@@ -487,6 +530,8 @@ def worker(shop,pid):
         except Exception as exc:
             c.rollback()
             message = str(exc) if isinstance(exc,(VisualError,hf.HFServiceError)) else ('Не удалось завершить этап. Проверь доступ к исходнику или подключение провайдера.')
+            if isinstance(exc, AgentAlreadyStarted):
+                message = 'Предыдущий вызов ИИ не подтверждён сохранённым результатом. Автоматического повтора нет.'
             row = get(c,pid)
             if row and any(x.get('phase')=='submitting' for x in row['clips'].values()):
                 message = 'Отправка не подтверждена. Проверь историю Higgsfield перед повтором.'

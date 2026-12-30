@@ -17,12 +17,12 @@ EVERY_MIN = {
 }
 
 
-BACKFILL = {"funnel_days", "paid_storage", "acceptance", "ad_kw", "jam_daily"}
+BACKFILL = {"paid_storage", "acceptance", "ad_kw", "jam_daily"}
 
 
 def due(c, account_id: int) -> list[str]:
     st = {r["collector"]: r for r in c.execute(
-        "SELECT collector,last_run_at,cursor FROM collector_state WHERE account_id=%s", (account_id,)).fetchall()}
+        "SELECT collector,last_run_at,cursor,last_error IS NOT NULL AS failed FROM collector_state WHERE account_id=%s", (account_id,)).fetchall()}
     now = datetime.now(timezone.utc)
     out = []
     from . import loadplan
@@ -30,13 +30,21 @@ def due(c, account_id: int) -> list[str]:
     for name, mins in EVERY_MIN.items():
         last = st.get(name, {}).get("last_run_at")
         cur = st.get(name, {}).get("cursor") or {}
-        if name == 'jam_daily' and cur.get('retry_after'):
+        if name in {'jam_daily', 'funnel_days'} and cur.get('retry_after'):
             try:
                 resume = datetime.fromisoformat(cur['retry_after'])
                 if resume.tzinfo is not None and resume > now:
                     continue
             except (TypeError, ValueError):
                 pass                                                 
+        if name == "funnel_days":
+                                                                                 
+                                                                                     
+            pending = not cur.get("coverage_version") or not cur.get("backfilled") or (cur.get("pages") and loadplan.night())
+            if (last is None or (pending and (not st[name].get("failed") or cur.get("retry_after")))
+                    or now - last >= timedelta(minutes=mins - 2)):
+                out.append(name)
+            continue
         if name == "ad_stats":
                                                                                  
                                                                                     

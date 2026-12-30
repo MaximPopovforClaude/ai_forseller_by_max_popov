@@ -21,6 +21,8 @@ export function visibleAct(a: Act, deep: boolean, main?: KeywordFilter) {
   return !!(main?.on && k?.candidate && ((k.frequency != null && k.frequency >= main.frequency)
     || (k.views != null && k.views >= main.views)));
 }
+const priceFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+export const PRICE_BEFORE_SPP_NOTE = "Средняя цена заказа после скидки продавца, до СПП. По статистике заказов WB за день.";
 export const PRICE_NOTE = "Средняя цена с СПП в заказах статистики WB за день, как на графике РНП. Без заказов или данных — прочерк. Сегодня — неполный день.";
 export const AD_GROUPS = [["all", "Вся реклама"], ["cpm", "CPM"], ["cpc", "CPC"], ["search", "Поиск"], ["rest", "Вне поиска · оценка"], ["prk", "ПРК"], ["unknown", "Тип оплаты неизвестен"]];
 export const AD_CLASS_NOTE = "CPM/CPC — способ оплаты. «Вне поиска» — оценка по разнице расходов, а не подтверждённое место показа. Разбивки по оплате и месту не складываются между собой.";
@@ -103,6 +105,11 @@ const AUTO: Record<string, { title: string; color: string }> = {
   "auto:entry": { title: "Точка входа", color: "#dc2626" },   // цвет с сервера: рост зелёный, просадка красный
 };
 
+export function actionNote(a: Act) {
+  // Prepared keyword notes from earlier releases may still include the old suffix.
+  return a.auto && a.keyword ? a.note?.replace(/(?:^| )Восстановлено из истории\.$/, "") : a.note;
+}
+
 export function chip(a: Act, kinds: Record<string, Kind>, day?: string) {
   const k = kinds[a.kind];
   const au = AUTO[a.kind];
@@ -110,10 +117,13 @@ export function chip(a: Act, kinds: Record<string, Kind>, day?: string) {
   const color = a.color || k?.color || au?.color || "#6b7280";
   const label = a.auto ? a.value || title : title + (a.value ? " " + a.value + (k?.unit && !/[₽шт%]/.test(a.value) ? " " + k.unit : "") : "");
   const time = actionTime(a, day), timeTitle = day ? actionTime(a) : time;
+  const note = actionNote(a);
   return (
     <span key={a.id} className={"chip" + (a.auto ? " auto" : "")} style={{ borderColor: color, color }}
-      title={(a.auto ? (a.kind === "auto:ad_command" ? "WB принял команду через платформу: " : a.kind === "auto:ad_config" ? "Настройка платформы: " : "Заметили сами (API): ") : (a.who ? a.who + ": " : "")) + label + (a.note ? "\n" + a.note : "") + (timeTitle ? "\n" + timeTitle : "")}>
+      title={(a.auto ? (a.kind === "auto:ad_command" ? "WB принял команду через платформу: " : a.kind === "auto:ad_config" ? "Настройка платформы: " : "Заметили сами (API): ") : (a.who ? a.who + ": " : "")) + label + (note ? "\n" + note : "") + (timeTitle ? "\n" + timeTitle : "")}>
       {a.auto ? "⚙ " : ""}{label}
+      {a.keyword && <span tabIndex={0} role="note" className="keyword-info" aria-label="Как рассчитана прибыль"
+        onClick={e=>{e.stopPropagation(); e.currentTarget.focus();}}>ⓘ<span className="keyword-help">Оценка прибыли до налога, если заказы пришлись на этот артикул. Учтены выкуп, себестоимость, комиссия, логистика и расход ключа. Фактический состав связанных покупок по ключу неизвестен.</span></span>}
       {time && <small className="action-time">{time}</small>}
     </span>
   );
@@ -124,19 +134,21 @@ export type DayRow = {
   orders_source?: string; mp?: string;
   orders: Record<string, number>; actions: Record<string, Act[]>;
   spp_days?: Record<string, number | null>;
+  price_before_spp_days?: Record<string, number | null>;
   price_spp_days?: Record<string, number | null>;
   ad_metrics?: Record<string, Record<string, AdMetric>>;
   ads?: Record<string, { all: number; ark: number; prk: number; search: number; rec: number; osum: number | null }>;
 };
-export function ActionDayContent({row: r, day: d, kinds, drr, deepAds, mainAds, dayPrices, daySpp, adStats, adGroups, adBasis}: {
+export function ActionDayContent({row: r, day: d, kinds, drr, deepAds, mainAds, dayPrices, dayBeforeSpp, daySpp, adStats, adGroups, adBasis}: {
   row: DayRow; day: string; kinds: Record<string, Kind>; drr: string[]; deepAds: boolean; mainAds?: KeywordFilter;
-  daySpp?: boolean; dayPrices: boolean; adStats: boolean; adGroups: string[]; adBasis: "limit" | "balance";
+  daySpp?: boolean; dayBeforeSpp?: boolean; dayPrices: boolean; adStats: boolean; adGroups: string[]; adBasis: "limit" | "balance";
 }) {
   const o = r.orders[d] ?? (r.orders_source === "wb_funnel" ? null : 0);
   const prevDay = new Date(new Date(d).getTime() - 864e5).toISOString().slice(0, 10);
   const p = r.orders[prevDay];
   const acts = (r.actions[d] || []).filter(a => visibleAct(a, deepAds, mainAds));
   const price = r.price_spp_days?.[d];
+  const beforeSpp = r.price_before_spp_days?.[d];
   return <>
     <div title={r.orders_source === "wb_funnel" ? "Заказы по воронке WB; прочерк — нет данных полного дня" : undefined}
       className={"o" + (o != null && p != null && o > p ? " up" : o != null && p != null && o < p ? " down" : "")}>{o ?? "—"}</div>
@@ -146,6 +158,8 @@ export function ActionDayContent({row: r, day: d, kinds, drr, deepAds, mainAds, 
     {daySpp && r.mp === "wb" && <div className="hint action-day-price" title="Скидка по сумме заказов артикула до и после СПП за этот день">СПП: {r.spp_days?.[d] == null ? "—" : nf1.format(r.spp_days[d]!) + " %"}</div>}
     {dayPrices && r.mp === "wb" && <div className="hint action-day-price" title={PRICE_NOTE}>
       Цена с СПП: {price == null ? "—" : num(price) + " ₽"}</div>}
+    {dayBeforeSpp && r.mp === "wb" && <div className="hint action-day-price" title={PRICE_BEFORE_SPP_NOTE}>
+      Цена до СПП: {beforeSpp == null ? "—" : priceFormat.format(beforeSpp) + " ₽"}</div>}
     {adStats && r.mp === "wb" && <AdStats data={r.ad_metrics?.[d]} groups={adGroups} basis={adBasis} />}
     {acts.map((a) => chip(a, kinds, d))}
   </>;

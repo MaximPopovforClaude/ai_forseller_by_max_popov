@@ -12,8 +12,10 @@ const http={get:async url=>{gets.push(url);if(url.includes('/manager/charts'))re
  return{days:['2026-11-15','2026-11-14'],month:'2026-11-01',mp:'wb',me:99,can_edit:true,kinds:[],rows:articles.map(a=>({...a,
   orders:{'2026-11-15':1},price_spp_days:{'2026-11-15':80},ads:{'2026-11-15':{all:10,ark:2,prk:8,search:7,rec:3,osum:100}},
   actions:{'2026-11-15':[{id:'d'+a.nm_id,kind:'auto:promo_day',auto:true,value:'В акции: Учебная'},
+   {id:'points'+a.nm_id,kind:'auto:review_points',auto:true,value:'Баллы за отзывы: выключены',detected_at:'2026-11-15T09:15:00Z'},
    {id:'e'+a.nm_id,kind:'auto:entry',auto:true,value:'Точка входа: Учебная'},
-   {id:'kw'+a.nm_id,kind:'auto:ad_kw_bid',auto:true,value:'Бид тест',keyword:{candidate:true,frequency:1000,views:null}},
+   {id:'kw'+a.nm_id,kind:'auto:ad_kw_bid',auto:true,value:'Бид тест',keyword:{candidate:true,frequency:1000,views:null},
+    note:'Клики 132 · расход 1 843 ₽. Восстановлено из истории.'},
    {id:'t'+a.nm_id,kind:'auto:ad_status',auto:true,value:'Реклама',detected_at:'2026-11-15T09:15:00Z'}]}}))};}};
 function compile(source,imports={}){const mod={exports:{}};new Function('require','module','exports',ts.transpileModule(source,
  {compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(n=>{
@@ -44,7 +46,18 @@ async function click(n){assert.ok(n);await act(()=>props(n).onClick())}
 async function render(staffOnly=null){await act(()=>root.render(h(Screen,{staffOnly})));await tick();}
 (async()=>{try{
  await render();assert.equal(tabs.length,1);assert.equal(gets.filter(x=>x.includes('/manager/board')).length,1);
+ assert.ok(!nodes().some(n=>n.tagName==='SUMMARY' && n.textContent==='Баллы за отзывы WB'));
+ assert.ok(!button('Загрузить статусы'));
+ assert.ok(walk(body()).some(n=>props(n).className==='chip auto' && n.textContent.includes('Баллы за отзывы: выключены')));
  const countKey=()=>nodes().filter(n=>n.tagName==='SPAN' && props(n).className==='chip auto' && n.textContent.includes('Бид тест')).length;
+ const keyChip=walk(body()).find(n=>props(n).className==='chip auto' && n.textContent.includes('Бид тест'));
+ assert.ok(props(keyChip).title.includes('Клики 132 · расход 1 843 ₽.'));
+ assert.ok(!props(keyChip).title.includes('Восстановлено из истории'));
+ await click(walk(body()).find(n=>n.tagName==='TD' && props(n).className==='day click' && n.contains(keyChip)));
+ const editor=nodes().find(n=>props(n).className==='modal');
+ assert.ok(editor.textContent.includes('Клики 132 · расход 1 843 ₽.'));
+ assert.ok(!editor.textContent.includes('Восстановлено из истории'));
+ await click(walk(editor).find(n=>props(n).className==='x'));
  assert.equal(countKey(),50);await click(button('Скрыть основные изменения РК'));assert.equal(countKey(),0);
  await click(button('Показать глубокие изменения РК'));assert.equal(countKey(),50);
  await click(button('Показать основные изменения РК'));assert.equal(countKey(),50);

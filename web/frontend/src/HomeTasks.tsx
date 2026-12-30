@@ -6,9 +6,9 @@ type Side = { days: number; orders: number; sum: number; ads: number; profit: nu
 type Task = { id: number; run_id: number | null; day: string; title: string; why: string; steps: string | null; tag: string; certainty: string; effect_week: number | null;
   priority: number; nm_ids: number[]; vc: string | null; status: string; status_by: string | null; status_note: string | null; status_who: string | null;
   outcome: { before: Side; after: Side; delta_profit_week: number; final: boolean; pending?: boolean; note?: string } | null; feedback: Fb; photo: string | null };
-type Coverage = { day: string; ready: boolean; warnings: string[]; fingerprint: string };
-type Run = { id: number; day: string; status: string; entry_ok: boolean | null; data_coverage?: Coverage | null; summary: string | null; started_at: string; finished_at: string | null };
-type Res = { enabled: boolean; today: string; runs: Record<string, Run>; tasks: Task[]; tags: Record<string, string>; cert: Record<string, string>;
+type Coverage = { missing_days?:string[]; day: string; ready: boolean; warnings: string[]; fingerprint: string };
+type Run = { reason?:string; id: number; day: string; status: string; entry_ok: boolean | null; data_coverage?: Coverage | null; summary: string | null; started_at: string; finished_at: string | null };
+type Res = { enabled: boolean; today: string; blocked_day?: string | null; runs: Record<string, Run>; tasks: Task[]; tags: Record<string, string>; cert: Record<string, string>;
   marketplace?: string; coverage?: Coverage | null; entry_day: string; entry_present: boolean | null; status_t: Record<string, string>; can_edit: boolean };
 
 const rub = (v: number | null | undefined) => v == null ? "—" : `${Math.round(v).toLocaleString("ru-RU")} ₽`;
@@ -100,10 +100,14 @@ export function HomeTasks({ shop }: { shop: number }) {
           {!ozon && run.entry_ok === false && <div className="disclaimer">{r.entry_present
             ? `Точки входа за ${dd(r.entry_day)} уже загружены, но текущие задачи были собраны без них. Нужна пересборка: автоматически до 18:00 МСК или по кнопке «пересобрать на сегодня».`
             : `⚠️ Точки входа за ${dd(r.entry_day)} ещё не загружены. Текущие задачи собраны без них; загрузите отчёт плагином и пересоберите задачи.`}</div>}</>
-          : run.status === "error" ? <span className="hint">Не удалось подтвердить завершение разбора. Сохранённые задачи показаны ниже; при повторном запросе сервер проверит возможность запуска.</span>
+          : run.status === "error" ? <span className="hint">{run.reason || "Разбор остановился до сохранения задач."}</span>
           : <span className="hint">⏳ Разбор идёт ({run.status === "requested" ? "в очереди" : "ИИ читает досье кабинета"}) — обычно 10–30 минут.
             {previous && " Пока показаны задачи предыдущего разбора."}</span>}
-      </div> : <div className="hint">Задачи на сегодня появятся после утреннего разбора (с 9:40 МСК).</div>)}
+      </div> : <div className={r.blocked_day ? "disclaimer" : "hint"}>{r.blocked_day
+        ? `Сегодняшний разбор приостановлен. Требуется проверить, чем закончился запуск за ${dd(r.blocked_day)}.`
+        : r.coverage?.ready === false ? "Разбор ждёт загрузки данных."
+        : "Разбор за сегодня ещё не начался. Расписание — с 09:40 МСК."}</div>)}
+      {!ozon && view === "today" && r.coverage?.missing_days?.length ? <div className="hint">Ждём точки входа за {r.coverage.missing_days.join(", ")}.</div> : null}
       {ozon && view === "today" && <div className="hint">
         Начисления и прибыль Ozon дополняются после доставки. Заказы и начисления относятся к разным датам.
         {r.coverage?.ready === false && <div className="disclaimer">За {dd(r.entry_day)} ещё нет достаточных данных о заказах для нового разбора.</div>}
@@ -115,7 +119,9 @@ export function HomeTasks({ shop }: { shop: number }) {
       {view === "week" && week.length > 0 && <div className="tasks-sum">За неделю: {week.length} задач — ✅ {cnt("done")} · ◐ {cnt("partial")} · ✖️ {cnt("not_done")}
         {cnt("skipped") > 0 && <> · не делаем {cnt("skipped")}</>}{!ozon && eff !== 0 && <> · итог выполненных: <b className={eff >= 0 ? "pos" : "neg"}>{eff > 0 ? "+" : ""}{rub(eff)}</b> прибыли в неделю (до/после, без поправки на фон)</>}</div>}
       {view === "yesterday" && r.runs[y]?.summary && <div className="tasks-sum">{r.runs[y].summary}</div>}
-      {!list.length ? <div className="hint">Задач нет.</div> : <div className="tasks-list">
+      {!list.length ? <div className="hint">{tag ? "По выбранному тегу задач нет."
+        : view === "yesterday" ? (r.runs[y]?.reason || (r.runs[y] ? "За вчера сохранённых задач нет." : "За вчера разбор не запускался."))
+        : view === "week" ? "За неделю сохранённых задач нет." : null}</div> : <div className="tasks-list">
         {list.map((t) => <TaskCard key={t.id} t={t} r={r} shop={shop} showDay={view === "week"} onDone={load} isCurrent={isCurrent} />)}
       </div>}
       <div className="hint">Точность: <b>точно</b> — видно в данных, <b>вероятно</b> — сильная связь, <b>гипотеза</b> — проверить. Выполнение отмечается само по журналу
@@ -156,7 +162,7 @@ function TaskCard({ t, r, shop, showDay, onDone, isCurrent }: { t: Task; r: Res;
           <span className={"badge st"} title={t.status_note || ""}>{ST_I[t.status]} {r.status_t[t.status]}{t.status_by === "auto" ? " (авто)" : t.status_by === "manual" ? ` (${t.status_who || "вручную"})` : ""}</span>
         </div>
         <div className="task-title">{t.title}</div>
-        {t.vc && <div className="hint">{t.vc}{t.nm_ids?.length ? ` · ${t.nm_ids.slice(0, 4).join(", ")}` : ""}</div>}
+        {t.vc && <div data-screen-field="article" className="hint">{t.vc}{t.nm_ids?.length ? ` · ${t.nm_ids.slice(0, 4).join(", ")}` : ""}</div>}
         <div className="task-why">{t.why}</div>
         {t.steps && <div className="task-steps">{t.steps}</div>}
         {t.status_note && <div className="hint">{t.status_note}</div>}

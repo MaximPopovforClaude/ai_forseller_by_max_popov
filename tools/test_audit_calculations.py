@@ -28,6 +28,8 @@ def tax(regime="Другая СНО", rate=0, vat=0, start=date(2000, 1, 1)):
 class TaxDB:
     def __init__(self, history): self.history = history
     def execute(self, sql, params=()):
+        if "FROM shop_exclusions" in sql and "count(*)" in sql:
+            return Rows([{"n": 0, "t": ""}])
         if "FROM tax_settings" in sql:
             rows = self.history
             if "regime=%s" in sql:

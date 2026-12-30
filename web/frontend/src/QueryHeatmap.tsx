@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { http } from './api';
 
-type Result = { status: string; months: string[]; rows: {query:string;values:Record<string,number|null>}[]; updated_at?:string; completed?:number; queries:string[]; limit:number };
+type Result = { status: string; failed_stage?:string; error?:string; months: string[]; rows: {query:string;values:Record<string,number|null>;sources?:Record<string,string>}[]; updated_at?:string; completed?:number; queries:string[]; limit:number };
 const messages:Record<string,string> = {empty:'Данные ещё не загружены.',queued:'Ожидает очереди Wildbox.',running:'Загружаем историю. Уже сохранённые месяцы доступны.',ready:'История сохранена.',no_key:'Подключите Wildbox в настройках аккаунта.',failed:'Загрузка остановлена из-за ошибки источника. Доступная история сохранена.',interrupted:'Загрузка прервалась. Доступная история сохранена.'};
 
 export function QueryHeatmap({shop,nm}:{shop:number;nm:string}) {
@@ -31,14 +31,14 @@ export function QueryHeatmap({shop,nm}:{shop:number;nm:string}) {
       <select aria-label="Шкала тепловой карты" value={scale} onChange={e=>setScale(e.target.value)}><option value="row">Цвет: внутри запроса</option><option value="all">Цвет: общая шкала</option></select>
     </div>
     {error&&<div className="err">{error}</div>}
-    <div className="hint">{data?messages[data.status]||data.status:'Читаем сохранённую историю…'} {data?.status==='running'&&`${data.completed||0} / ${data.queries.length} запросов.`}
+    <div className="hint">{data?messages[data.status]||data.status:'Читаем сохранённую историю…'} {data?.failed_stage==="queries"?"Не удалось получить запросы товара.":data?.failed_stage==="months"?"Не удалось получить частотность по месяцам.":""} {data?.error} {data?.status==='running'&&`${data.completed||0} / ${data.queries.length} запросов.`}
       {data?.updated_at&&` Обновлено ${new Date(data.updated_at).toLocaleString('ru-RU')}.`}</div>
     <div className="hint">До {data?.limit||100} запросов товара из ответа Wildbox за 14 дней. Частотность относится ко всему запросу на WB, а не к показам вашего товара.
-      Чем насыщеннее цвет, тем выше частотность. Прочерк — данных нет; 0 — подтверждённый ноль. Текущий месяц может быть неполным. Прогнозные месяцы исключены.</div>
+      Чем насыщеннее цвет, тем выше частотность. Прочерк — данных нет; 0 — подтверждённый ноль. Текущий месяц может быть неполным. Звёздочкой отмечена частотность из Джема за полный месяц.</div>
     {!!data?.months.length&&<div className="board-wrap"><table className="board-t"><thead><tr><th>Запрос</th>{data.months.map(m=><th key={m}>{m.slice(5,7)}.{m.slice(0,4)}</th>)}</tr></thead>
       <tbody>{rows.map(r=>{const rowMax=Math.max(1,...Object.values(r.values).map(v=>v??0));return <tr key={r.query}><th>{r.query}</th>{data.months.map(m=>{
         const value=r.values[m],intensity=value==null?0:Math.log1p(value)/Math.log1p(scale==='row'?rowMax:max);
-        return <td key={m} className="n" style={value!=null&&value>0?{backgroundColor:`rgba(122,84,224,${.12+.68*intensity})`}:undefined} title={`${r.query} · ${m.slice(0,7)}`}>{value==null?'—':new Intl.NumberFormat('ru-RU',{maximumFractionDigits:0}).format(value)}</td>;
+        return <td key={m} className="n" style={value!=null&&value>0?{backgroundColor:`rgba(122,84,224,${.12+.68*intensity})`}:undefined} title={`${r.query} · ${m.slice(0,7)} · ${r.sources?.[m]||"Wildbox"}`}>{value==null?'—':new Intl.NumberFormat('ru-RU',{maximumFractionDigits:0}).format(value)}{r.sources?.[m]?"*":""}</td>;
       })}</tr>})}</tbody></table></div>}
     {data?.status==='ready'&&!data.rows.length&&<p className="hint">Wildbox не вернул запросов для этого товара.</p>}
   </div>;

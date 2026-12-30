@@ -169,7 +169,7 @@ def _season(c, query: str) -> dict[date, dict]:
 def fetch_season(c, call, query: str, reference: date | None = None) -> int:
     """Помесячная частотность и средний чек выдачи по запросу (Wildbox seasonality.predict, шаг — месяц) за ~2 года."""
     frm = min(add_months(base_month(), -26), add_months(reference or base_month(), -12)).isoformat()
-    res = call("get_external_analytics", schema_name="external.seasonality.predict", extra_fields="price,weighted_price",
+    res = call("product_report", schema_name="external.seasonality.predict", extra_fields="price,weighted_price",
                params={"wb_search": query, "month_width": True, "date_from": frm}) or {}
     n = 0
     for d in ((res.get("data") or {}).get("dynamic") or []):
@@ -177,7 +177,7 @@ def fetch_season(c, call, query: str, reference: date | None = None) -> int:
             continue
         m = date.fromisoformat(str(d["date"])[:10]).replace(day=1)
         c.execute("""INSERT INTO plan_season(query,month,frequency,price,wprice) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (query,month)
-                     DO UPDATE SET frequency=EXCLUDED.frequency, price=EXCLUDED.price, wprice=EXCLUDED.wprice, fetched_at=now()""",
+                     DO UPDATE SET frequency=coalesce(EXCLUDED.frequency,plan_season.frequency), price=coalesce(EXCLUDED.price,plan_season.price), wprice=coalesce(EXCLUDED.wprice,plan_season.wprice), fetched_at=now()""",
                   (query, m, d.get("frequency"), d.get("price_per_position"), d.get("weighted_price_per_position")))
         n += 1
     c.commit()
@@ -186,7 +186,7 @@ def fetch_season(c, call, query: str, reference: date | None = None) -> int:
 
 def detect_query(c, call, shop: int, nm: int) -> str | None:
     """Главный запрос артикула: самый частотный, где мы в топ-100 органики; нет — первый с предметом в тексте; иначе самый частотный."""
-    kw = call("get_external_analytics", schema_name="external.products.keywords", params={"product_id": nm, "period": 14}, max_rows=10) or {}
+    kw = call("product_report", schema_name="external.products.keywords", params={"product_id": nm, "period": 14}, max_rows=10) or {}
     qs = []
     for r in kw.get("rows") or []:
         pos = sorted(x.get("position") for x in r.get("dynamic") or [] if x.get("position"))
@@ -370,7 +370,7 @@ def auto_build(shop: int, user_id: int | None = None, call=None, plan_id=None) -
                       (json.dumps(prog, ensure_ascii=False), status, status, run))
             c.commit()
         try:
-            tok = market.shop_token(c, shop)
+            tok = market.report_token(c, shop)
             if call is None and tok:
                 call = lambda tool, **a: market._call(tok, tool, **a)              
             reference = plan_base(c, shop, plan_id)

@@ -36,6 +36,7 @@ class Sql(unittest.TestCase):
         self.c=Db(self.cluster,'case_'+uuid4().hex)
         self.c.raw(f'CREATE SCHEMA {self.c.schema}; SET search_path={self.c.schema};'+'''
           CREATE TABLE api_log(account_id int,method text,params jsonb,status int,rows int,error text,duration_ms int);
+          CREATE TABLE raw_rows(account_id int,source text,row_date date,data jsonb);
           CREATE TABLE api_rate(account_id int,bucket text,next_allowed timestamptz);
           CREATE TABLE agg_nm_day(account_id int,nm_id bigint,day date,data jsonb,PRIMARY KEY(account_id,nm_id,day));
           CREATE TABLE agg_state(account_id int,name text,covered_from date,covered_to date);

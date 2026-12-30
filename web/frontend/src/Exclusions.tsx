@@ -79,7 +79,7 @@ export function Exclusions({ shop }: { shop: number }) {
           <tr key={r.nm_id} className={r.off ? "excl-off" : ""}>
             <td>{d.can_edit && <input type="checkbox" checked={sel.has(r.nm_id)} onChange={() => setSel((s) => { const n = new Set(s); if (n.has(r.nm_id)) n.delete(r.nm_id); else n.add(r.nm_id); return n; })} />}</td>
             <td>{r.photo && <img src={r.photo} className="thumb" alt="" loading="lazy" />}</td>
-            <td><b>{r.vendor_code}</b><div className="hint">{r.nm_id} · {(r.title || "").slice(0, 50)}</div></td>
+            <td><b>{r.vendor_code}</b><div className="hint">{r.nm_id} · <span data-screen-field="productname">{(r.title || "").slice(0, 50)}</span></div></td>
             <td>{r.brand}</td><td>{r.subject}</td><td className="n">{r.orders_30d}</td>
             <td>{d.can_edit ? <input type="checkbox" checked={!offNow("nm", r.nm_id, r.off && r.direct) && !(r.off && !r.direct)} disabled={r.off && !r.direct}
               title={r.off && !r.direct ? "Отключён брендом или предметом — включите их выше" : ""} onChange={(e) => toggle("nm", r.nm_id, r.off && r.direct, !e.target.checked)} />

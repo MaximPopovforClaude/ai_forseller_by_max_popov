@@ -1,12 +1,14 @@
+import { OrderProfitCell, profitLabel } from "./OrderProfit";
+import { Warehouse } from "./Warehouse";
 import { Repricer } from "./Repricer";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgGridReact } from "ag-grid-react";
 import { AllCommunityModule, ModuleRegistry, themeQuartz, colorSchemeDark, colorSchemeLight, type CellStyle, type ColDef, type ColGroupDef } from "ag-grid-community";
-import { api, http, type Col, type Me, type ShopStaff, type Tab, type TabData, type TabQ } from "./api";
+import { api, http, type Col, type Me, type ShopStaff, type Tab, type TabData, type TabQ, type PnlSelection } from "./api";
 import { copyCell } from "./copy";
 import { ChartPanel } from "./Chart";
 import { LayoutEditor } from "./LayoutEditor";
-import { TaxForm } from "./TaxForm";
+import { TaxForm, TaxComparison } from "./TaxForm";
 import { QueryHeatmap } from "./QueryHeatmap";
 import { JamDeep, JamLoading } from "./JamDeep";
 import { Home } from "./Home";
@@ -18,10 +20,15 @@ import { AboutPage, LegalNote, LegalPage, TermsGate } from "./Legal";
 import { Assistant, Gnome, GNOME_ACTS } from "./Assistant";
 import { Account } from "./Account";
 import { ManagerPicker } from "./ManagerPicker";
+import { ScreenCamera } from "./ScreenCamera";
+import { DetmirFinance, DetmirOpeningStock } from "./DetmirFinance";
+import { DetmirFiles } from "./DetmirFiles";
+import { DetmirEntry } from "./DetmirEntry";
 import { ArtPicker } from "./ArtPicker";
 import { InvitePage } from "./Members";
 import { MagicPage } from "./Notify";
 import { PasswordResetPage } from "./PasswordReset";
+import { DetmirBoard } from "./DetmirBoard";
 import { ActionsBoard } from "./ActionsBoard";
 import { PriceLab } from "./PriceLab";
 import { Competitors } from "./Competitors";
@@ -123,7 +130,14 @@ function colDef(c: Col): ColDef {
         cellClass: (p) => (p.data?.fmt === "h" ? "row-h" : "") };
     case "rowfmt":
       return { ...base, filter: false, sortable: false, type: "rightAligned", width: 130,
+        cellRendererSelector: (p) => {
+          const detail = p.data?.order_profit_details?.[c.field];
+          return detail && p.value == null ? { component: OrderProfitCell,
+            params: { detail, heading: c.title, format: p.data.fmt } } : undefined;
+        },
         valueFormatter: (p) => {
+          const detail = p.data?.order_profit_details?.[c.field];
+          if (detail && p.value == null) return profitLabel(detail, p.data.fmt);
           if (p.value == null || p.data?.fmt === "h") return "";
           const v = Number(p.value);
           return p.data?.fmt === "pct" ? nf2.format(v * 100) + " %" : p.data?.fmt === "num" ? nf2.format(v) : nf.format(v);
@@ -236,7 +250,7 @@ function Login({ onDone }: { onDone: () => void }) {
 }
 
 
-const pageIsDashboard = (tab: string) => ["dash5", "dash_nm", "dash_nm_days", "dash_group", "by_days"].includes(tab);
+const pageIsDashboard = (tab: string) => ["dash5", "dash_nm", "dash_nm_days", "dash_group", "by_days", "by_months", "dash_nm_months"].includes(tab);
 
 export default function App() {
   const [me, setMe] = useState<Me | null>(null);
@@ -264,7 +278,9 @@ export default function App() {
     return p.get('hf') ? 'account' : 'tab';
   });
   useEffect(() => {
-    const onPop = () => setPage(/^\/compare(?:\/\d+)?\/?$/.test(window.location.pathname) ? "compare" : "tab");
+    const onPop = () => {
+      setPage(/^\/compare(?:\/\d+)?\/?$/.test(window.location.pathname) ? "compare" : "tab");
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -295,6 +311,10 @@ export default function App() {
   });
   useEffect(() => { try { if (!narrow()) localStorage.setItem("side_open", sideOpen ? "1" : "0"); } catch { /* нет хранилища */ } }, [sideOpen]);
   const navRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (page === "tab" && tab.startsWith("dm_") && mainRef.current) mainRef.current.scrollTop = 0;
+  }, [shop, page, tab]);
   const [tbEdit, setTbEdit] = useState(false);       // настройка панели вкладок
   const [more, setMore] = useState(false);           // «Ещё ▾» — вкладки не на панели
   // ширина столбцов: узкие (заголовок до 3 строк) / по содержимому / широкие (заголовок в 1 строку)
@@ -340,7 +360,7 @@ export default function App() {
   useEffect(() => {   // сменили магазин WB ↔ Ozon — открыть первую вкладку его набора, если текущей там нет
     if (!me || !shop) return;
     const m = me.shops.find((s) => s.id === shop)?.marketplace;
-    const list = m === "ozon" ? me.oz_tabs : m === "ym" ? me.ym_tabs : me.tabs;
+    const list = m === "detmir" ? me.dm_tabs || [] : m === "ozon" ? me.oz_tabs : m === "ym" ? me.ym_tabs : me.tabs;
     if (list.length && !list.some((t) => t.key === tab)) setTab(list[0].key);
   }, [me, shop]);   // eslint-disable-line react-hooks/exhaustive-deps
   const openTab = (k: string) => { setTab(k); setPage("tab"); if (narrow()) setSideOpen(false); };
@@ -414,14 +434,16 @@ export default function App() {
   const [pageLimit, setPageLimit] = useState(0);                 // 0 — по умолчанию (сервер отдаёт 100 строк большой таблицы), -1 — все
   const [srvSort, setSrvSort] = useState<{ field: string; desc: boolean } | null>(null);
   useEffect(() => { setPageLimit(0); setSrvSort(null); }, [shop, tab, from, to, nm, group, staffSel, orderSource]);
-  const tabQ: TabQ = { from, to, nm, ...(orderSourceEnabled ? { orderSource } : {}), group: GROUP_TABS.has(tab) ? group : "", ...(tab === "v2_unit" ? { p1from: p1.from, p1to: p1.to, perUnit } : {}),
+  const [comparison, setComparison] = useState<{shop: number; selection: PnlSelection} | null>(null);
+  const pnl = shop === comparison?.shop ? comparison.selection : {months: 12};
+  const tabQ: TabQ = { from, to, nm, ...(tab === "pnl_tax_compare" ? {pnl} : {}), ...(orderSourceEnabled ? { orderSource } : {}), group: GROUP_TABS.has(tab) ? group : "", ...(tab === "v2_unit" ? { p1from: p1.from, p1to: p1.to, perUnit } : {}),
     limit: pageLimit || undefined, sort: srvSort?.field, desc: srvSort?.desc, staff: staffSel };
   const { data, loading, error: tabError } = useTabData(shop, tab,
     tab === "mgr_actions" ? { from, to, nm: "" } : tabQ, page === "tab", reload);
   useEffect(() => setErr(""), [shop, tab, page]);
   const partial = !!data?.rows_total && data.rows_total > data.rows.length;
   const [costMissing, setCostMissing] = useState(false);       // лист «Себестоимость»: только товары без себестоимости
-  const isCost = data?.editable === "cost";
+  const isCost = data?.editable === "cost" || data?.key === "dm_cost";
   const gridRows = isCost && costMissing ? (data?.rows || []).filter((r) => r.cost == null) : data?.rows || [];
   useEffect(() => { if (!loading) fit(); }, [loading, data]);
   useEffect(() => {      // вкладка ещё грузит данные (Джем) — перезапросить сама
@@ -486,8 +508,12 @@ export default function App() {
       // группы колонок как в таблице: подпись группы действует до следующей подписи
       let cur: ColGroupDef | null = null;
       for (const c of list) {
-        if (c.group) { cur = { headerName: c.group, children: [] }; out.push(cur); }
-        if (cur && c.group !== undefined && (c.group || cur)) cur.children.push(colDef(c)); else out.push(colDef(c));
+        if (c.group) { cur = { headerName: c.group, children: [], marryChildren: data?.key === "pnl_tax_compare" }; out.push(cur); }
+        if (cur && c.group !== undefined) {
+          const def = colDef(c);
+          if (data?.key === "pnl_tax_compare") def.minWidth = c.field.startsWith("alt_") ? 151 : 124;
+          cur.children.push(def);
+        } else out.push(colDef(c));
       }
     }
     // сортировка по умолчанию от сервера (2#Сводная — по сумме заказов за 4 недели): строки уже по порядку, показываем стрелку
@@ -606,7 +632,7 @@ export default function App() {
           const dir = rowDir(String(r.label || ""));
           let v = Number(p.value), w = Number(r[prev]);
           if (dir < 0 && v <= 0 && w <= 0) { v = -v; w = -w; }   // расходы в листах со знаком «−»: больше расход = больше по модулю
-          if (!dir || !Number.isFinite(v) || !Number.isFinite(w) || v === w || (r[prev] == null)) return undefined;
+          if (p.value == null || !dir || !Number.isFinite(v) || !Number.isFinite(w) || v === w || (r[prev] == null)) return undefined;
           const ch = r.fmt === "pct" ? (v - w) * 10 : w ? (v - w) / Math.abs(w) : Math.sign(v - w);   // п.п. ×10 ≈ доля
           const good = Math.sign(ch) * dir > 0;
           if (trend === "text") return { color: good ? "#16a34a" : "#dc2626", fontWeight: "600" };
@@ -619,7 +645,7 @@ export default function App() {
     }
     // PnL: строки/столбцы прибыли — по знаку: плюс зелёный (больше — зеленее), минус красный (больше убыток — темнее) 
     if (data && PNL_TABS.test(data.key)) {
-      const isTot = (f: string, t: string) => f === "total" || /^Y\d{4}$/.test(f) || /итого/i.test(t);
+      const isTot = (f: string, t: string) => f === "total" || f === "alt_total" || /^Y\d{4}$/.test(f) || /итого/i.test(t);
       const tot = new Set(data.columns.filter((c) => isTot(c.field, c.title || "")).map((c) => c.field));
       const shade = (v: number, top: number): CellStyle | undefined => {
         if (!v || !top) return undefined;
@@ -672,11 +698,20 @@ export default function App() {
         onCellClicked: (p: { value: unknown }) => p.value != null && String(p.value).length > 45 && setFull({ title: String(d.headerName || ""), text: String(p.value) }) });
     };
     for (const d of out) ("children" in d ? (d.children as ColDef[]).forEach(wrap) : wrap(d as ColDef));
+    if (data?.key==="dm_cost" && !["editor","admin","owner"].includes(me?.shops.find(s=>s.id===shop)?.role || "")) {
+      for (const d of out) if ("field" in d && d.field==="cost") d.editable=false;
+    }
+    if (["dm_stock","dm_stock_fbs","dm_order_days"].includes(data?.key || "")) {
+      for(const d of out) if ("field" in d) {
+        if(d.field==="article") d.pinned="left";
+        if(d.field && /^\d{4}-/.test(d.field)) d.valueFormatter=p=>p.value==null?"—":nf.format(Number(p.value));
+      }
+    }
     const my = pins[data?.key || tab] || {};
     const pin = (d: ColDef) => { if (d.field && d.field in my) d.pinned = my[d.field] ? "left" : null; };
     for (const d of out) ("children" in d ? (d.children as ColDef[]).forEach(pin) : pin(d as ColDef));
     return out;
-  }, [viewCols, data, trend, pins, tab, srvSort]);
+  }, [viewCols, data, trend, pins, tab, srvSort, me, shop]);
   const pinnedNow = (field: string, type: string) => { const m = pins[data?.key || tab] || {}; return field in m ? m[field] : type === "label"; };
   const totals = useMemo(() => {
     if (data?.total_row && data.rows.length) return [data.total_row];
@@ -703,8 +738,9 @@ export default function App() {
 
   const shopMp = me.shops.find((s) => s.id === shop)?.marketplace || "wb";
   const isOz = shopMp === "ozon";
+  const isDm = shopMp === "detmir";
   const isYm = shopMp === "ym";
-  const allTabs = (isOz ? me.oz_tabs : isYm ? me.ym_tabs : me.tabs).map(navigationGroup);     // магазин Ozon / Маркета — свои листы
+  const allTabs = (isDm ? me.dm_tabs || [] : isOz ? me.oz_tabs : isYm ? me.ym_tabs : me.tabs).map(navigationGroup);     // магазин Ozon / Маркета — свои листы
   const hiddenKeys = me.hidden_tabs?.[shopMp] || [];
   const tabsList = allTabs.filter((t) => !hiddenKeys.includes(t.key) || t.key === tab);   // скрытые — только в меню настройки
   const saveHidden = (keys: string[]) => {
@@ -739,22 +775,24 @@ export default function App() {
         </div>
       </div>}
       {me.terms_need && <TermsGate onDone={loadMe} />}
-      {!presentingTotal && <Sidebar repricerEnabled={!!shop && !isOz && !isYm} homeInWork={true} me={{ ...me, tabs: tabsList }} allTabs={allTabs} hidden={hiddenKeys} onHidden={saveHidden} ws={ws} open={sideOpen} onToggle={() => setSideOpen((x) => !x)} page={page} tab={tab} onTab={openTab}
+      {!presentingTotal && <Sidebar catalogOnly={isDm} repricerEnabled={!!shop && !isOz && !isYm && !isDm} homeInWork={true} me={{ ...me, tabs: tabsList }} allTabs={allTabs} hidden={hiddenKeys} onHidden={saveHidden} ws={ws} open={sideOpen} onToggle={() => setSideOpen((x) => !x)} page={page} tab={tab} onTab={openTab}
         onPage={(p) => { setPage(p); if (narrow()) setSideOpen(false); }} theme={theme}
         onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onLogout={() => api.logout().then(() => setNeed(true))}
-        onAssistant={() => { setAsOpen((x) => !x); if (narrow()) setSideOpen(false); }} />}
-      {!presentingTotal && gnome && !asOpen && shop && <button className={"gnome-fab" + (gAct ? " busy" : "")} title="Стометрик — спроси про свой магазин" onClick={() => setAsOpen(true)}>
+        onAssistant={isDm ? undefined : () => { setAsOpen((x) => !x); if (narrow()) setSideOpen(false); }} />}
+      {!presentingTotal && !isDm && gnome && !asOpen && shop && <button className={"gnome-fab" + (gAct ? " busy" : "")} title="Стометрик — спроси про свой магазин" onClick={() => setAsOpen(true)}>
         <Gnome size={64} act={gAct?.act} /><span className="gnome-hi">{gAct?.say || "Спроси меня!"}</span>
         <span className="gnome-x" title="Скрыть гномика (вернуть — в чате Стометрика или пункт меню)" onClick={(e) => { e.stopPropagation(); setGnome(false); }}>×</span>
       </button>}
-      {!presentingTotal && <Assistant shop={shop} open={asOpen} onClose={() => setAsOpen(false)} gnome={gnome} onGnome={setGnome} />}
+      {!presentingTotal && !isDm && <Assistant shop={shop} open={asOpen} onClose={() => setAsOpen(false)} gnome={gnome} onGnome={setGnome} />}
       {!presentingTotal && sideOpen && <div className="side-shade" onClick={() => setSideOpen(false)} />}
       <div className="body">
+      {presentingTotal && <div className="screen-camera-total"><ScreenCamera /></div>}
       {!presentingTotal && <>
       <header>
+        {<ScreenCamera />}
         <button className="burger-m" title="Меню" onClick={() => setSideOpen(true)}>☰</button>
         <select value={shop ?? ""} onChange={(e) => { setShop(Number(e.target.value)); setNm(""); }}>   {/* артикулы другого магазина не переносим */}
-          {me.shops.map((s) => <option key={s.id} value={s.id}>{s.marketplace === "ozon" ? "🔵 Ozon" : s.marketplace === "ym" ? "🟡 Маркет" : "🟣 WB"} · {s.title || s.name}</option>)}
+          {me.shops.map((s) => <option data-screen-field="shop-picker" key={s.id} value={s.id}>{s.marketplace === "detmir" ? "🟢 ДМ" : s.marketplace === "ozon" ? "🔵 Ozon" : s.marketplace === "ym" ? "🟡 Маркет" : "🟣 WB"} · {s.title || s.name}</option>)}
         </select>
         <label>с <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
         <label>по <input type="date" value={to} onChange={(e) => setTo(e.target.value)} /></label>
@@ -788,7 +826,7 @@ export default function App() {
             </div>
           </details>
         )}
-        {shop && data && !data.custom && !data.form && data.columns.length > 0 && data.key === tab && <>
+        {shop && data && (!data.custom || data.custom === "detmir_board") && !data.form && data.columns.length > 0 && data.key === tab && <>
           <a className="btn" title="Скачать эту таблицу в Excel (.xlsx): те же фильтры и столбцы, все строки"
             href={api.tabXlsx(shop, tab, tabQ, expCols)}>⬇ Excel</a>
           {me?.gsheet && <button disabled={gBusy} title="Создать Google Таблицу с этой вкладкой (те же фильтры и столбцы, все строки); доступ — на вашу почту"
@@ -801,6 +839,11 @@ export default function App() {
               }).catch((e) => { w?.close(); alert(e.message); }).finally(() => setGBusy(false));
             }}>{gBusy ? "Создаю таблицу…" : "📗 Google Таблица"}</button>}
         </>}
+        {page === "tab" && (tab === "by_months" || tab === "dash_nm_months") && to && [3, 6, 12].map(months =>
+          <button key={months} title="От начала месяца до выбранной конечной даты" onClick={() => {
+            const end = new Date(to);
+            setFrom(iso(new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() + 1 - months, 1))));
+          }}>{months} мес.</button>)}
         {page === "tab" && orderSourceEnabled && <label>Расчёт по заказам: <select aria-label="Источник заказов для расчёта" value={orderSource}
           onChange={(e) => changeOrderSource(e.target.value as "funnel" | "statistics")}>
           <option value="funnel">Воронка WB</option>
@@ -815,9 +858,9 @@ export default function App() {
           <select value={group} onChange={(e) => setGroup(e.target.value)}>
             <option value="">{tab === "dash_group" ? "— группа —" : "— все товары (склейка не выбрана) —"}</option>
             {artGroups.some((g) => g.kind === "own") && <optgroup label="Мои группы">
-              {artGroups.filter((g) => g.kind === "own").map((g) => <option key={g.key} value={g.key}>{g.title}</option>)}</optgroup>}
+              {artGroups.filter((g) => g.kind === "own").map((g) => <option data-screen-field="grp" key={g.key} value={g.key}>{g.title}</option>)}</optgroup>}
             <optgroup label={tab === "dash_group" ? "Карточки WB (артикулы одной карточки)" : "Модели Ozon (SKU одной модели)"}>
-              {artGroups.filter((g) => g.kind === "card").map((g) => <option key={g.key} value={g.key}>{g.title}</option>)}</optgroup>
+              {artGroups.filter((g) => g.kind === "card").map((g) => <option data-screen-field="grp" key={g.key} value={g.key}>{g.title}</option>)}</optgroup>
           </select>
         )}
       </header>
@@ -850,7 +893,7 @@ export default function App() {
         {tbEdit && <TabBarEdit all={navTabs} keys={barKeys} onSave={saveBar} onClose={() => setTbEdit(false)} />}
       </div>
       </>}
-      <main>
+      <main ref={mainRef}>
         {wsId && (page === "account" || page === "billing" || page === "ai") &&
           <nav className="adm-tabs account-sections" aria-label="Разделы настроек аккаунта">
             {([['account', 'Профиль и настройки'], ['billing', 'Тариф и оплата'], ['ai', 'Нейросети (MCP)']] as const).map(([key, title]) =>
@@ -864,24 +907,26 @@ export default function App() {
         {page === "referral" && <Referral />}
         {page === "admin" && me.user.superadmin && (<Admin onShopsChanged={loadMe} />)}
         {page === "about" && <AboutPage />}
-        {page === "compare" && <ComparePage embedded />}
+        {!isDm && page === "compare" && <ComparePage embedded />}
         {page === "service_news" && <ServiceNews tabTitle={(k) => allTabs.find((t) => t.key === k)?.title || null} onTab={openTab}
           onSeen={() => setMe((m) => m && { ...m, news_unread: 0 })} />}
-        {page === "reviews" && shop && (isYm ? <div className="hint">Отзывы Яндекс Маркета — позже. Выберите магазин WB или Ozon.</div>
+        {!isDm && page === "reviews" && shop && (isYm ? <div className="hint">Отзывы Яндекс Маркета — позже. Выберите магазин WB или Ozon.</div>
           : <Reviews shop={shop} onSettings={() => setPage("actions")} />)}
-        {page === "questions" && shop && (isOz || isYm ? <div className="hint">Вопросы пока только для WB. Выберите магазин WB.</div>
+        {!isDm && page === "questions" && shop && (isOz || isYm ? <div className="hint">Вопросы пока только для WB. Выберите магазин WB.</div>
           : <Questions shop={shop} onSettings={() => setPage("actions")} />)}
-        {page === "repricer" && shop && !isOz && !isYm && <Repricer key={shop} shop={shop} onSettings={() => setPage("actions")} onTab={(key,id)=>{if(id)setNm(String(id));openTab(key);}} />}
-        {page === "actions" && shop && (isYm ? <div className="hint">Взаимодействия с кабинетом Яндекс Маркета — позже. Магазин Маркета пока только для аналитики.</div>
+        {page === "warehouse" && shop && !isOz && !isYm && !isDm && <Warehouse key={shop} shop={shop} selection={effectiveNm} theme={gridTheme} />}
+        {page === "repricer" && shop && !isOz && !isYm && !isDm && <Repricer key={shop} shop={shop} onSettings={() => setPage("actions")} onTab={(key,id)=>{if(id)setNm(String(id));openTab(key);}} />}
+        {!isDm && page === "actions" && shop && (isYm ? <div className="hint">Взаимодействия с кабинетом Яндекс Маркета — позже. Магазин Маркета пока только для аналитики.</div>
           : <Actions shop={shop} />)}
         {page === "total" && <Total dark={theme === "dark"} presentation={totalPresentation} onPresentationChange={changeTotalPresentation} shopIds={me.shops.map(s => s.id)} />}
         {page === 'balance' && wsId && <Balance key={wsId} wsId={wsId} />}
         {page === "kb" && wsId && <Kb wsId={wsId} />}
-        {page === "ads" && shop && (isOz || isYm ? <div className="hint">Управление рекламой Ozon — следующим шагом. Выберите магазин WB.</div>
+        {!isDm && page === "ads" && shop && (isOz || isYm ? <div className="hint">Управление рекламой Ozon — следующим шагом. Выберите магазин WB.</div>
           : <Ads shop={shop} onSettings={() => setPage("actions")} />)}
-        {page === "seo" && shop && (isOz || isYm ? <div className="hint">SEO пока только для магазинов WB. Выберите магазин WB.</div> : <SeoBlock shop={shop} />)}
-        {page === "visual" && shop && (isOz || isYm ? <div className="hint">Визуал пока только для магазинов WB. Выберите магазин WB.</div> : <VisualBlock shop={shop} videoEnabled={true} />)}
-        {page === "cards" && shop && (isOz || isYm ? <div className="hint">Редактирование карточек Ozon — позже. Выберите магазин WB.</div>
+        {!isDm && page === "seo" && shop && (isOz || isYm ? <div className="hint">SEO пока только для магазинов WB. Выберите магазин WB.</div> : <SeoBlock shop={shop} />)}
+        {!isDm && page === "visual" && shop && (isOz || isYm ? <div className="hint">Визуал пока только для магазинов WB. Выберите магазин WB.</div> : <VisualBlock shop={shop} videoEnabled={true}
+        />)}
+        {!isDm && page === "cards" && shop && (isOz || isYm ? <div className="hint">Редактирование карточек Ozon — позже. Выберите магазин WB.</div>
           : <Cards shop={shop} initNm={cardsNm} onSettings={() => setPage("actions")} />)}
         {page === "tab" && <>
         {tabsList.find((t) => t.key === tab)?.help && (helpOff
@@ -891,6 +936,17 @@ export default function App() {
         {err && <div className="err">{err}</div>}
         {tabError && <div className="err" role="alert">{tabError} <button onClick={() => setReload((x) => x + 1)}>Повторить загрузку</button></div>}
         {loading && <div className="hint" role="status">Загружаю «{tabsList.find((t) => t.key === tab)?.title || tab}»…</div>}
+        {shop && isDm && (tab === "dm_fbo_profit" || tab === "dm_actions") && data?.key === tab &&
+          ["editor","admin","owner"].includes(me.shops.find(s=>s.id===shop)?.role || "") &&
+          <DetmirEntry key={shop+":"+tab+":"+effectiveNm} shop={shop} selected={effectiveNm || ""} costs={tab==="dm_fbo_profit"} onSave={()=>setReload(x=>x+1)} />}
+        {shop && isDm && tab==="dm_files" &&
+          <DetmirFiles key={shop} shop={shop} rows={data?.key===tab ? data.rows : undefined}
+            canEdit={["editor","admin","owner"].includes(me.shops.find(s=>s.id===shop)?.role || "")} onSave={()=>setReload(x=>x+1)}/>}
+        {shop && isDm && tab==="dm_stock" && data?.key===tab && ["editor","admin","owner"].includes(me.shops.find(s=>s.id===shop)?.role || "") &&
+          <DetmirOpeningStock key={shop} shop={shop} onSave={()=>setReload(x=>x+1)}/>}
+        {shop && data?.key === tab && (tab === "dm_online_price" || tab === "dm_cost") && <DetmirFinance
+          key={shop+":"+tab+":"+to+":"+effectiveNm} shop={shop} day={data.as_of || to} rows={data.rows} online={tab==="dm_online_price"}
+          canEdit={["editor","admin","owner"].includes(me.shops.find(s=>s.id===shop)?.role || "")} onSave={()=>setReload(x=>x+1)}/>}
         {data?.note && data.key === tab && <div className="hint">ℹ️ {data.note}</div>}
         {data?.unit && data.key === tab && <div className="unit-per">
           <div><b>Первый период</b>
@@ -905,7 +961,9 @@ export default function App() {
         {data?.key === tab && <JamLoading text={data.loading_status} />}
         {data?.stale && <div className="hint">Пришли новые данные — показан расчёт на {new Date(data.cached_at!).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}, свежий считается (обновите страницу через минуту).</div>}
         {data?.dangers && shop && <ChecklistTop shop={shop} dangers={data.dangers} editor={data.max_editor} onSaved={() => setReload((x) => x + 1)} />}
-        {data && data.form === "tax" && shop && <TaxForm shop={shop} data={data} onSaved={() => setReload((x) => x + 1)} />}
+        {tab === "pnl_tax_compare" && shop && <TaxComparison key={shop} value={pnl}
+          regimes={data?.regimes} onApply={selection => setComparison({shop, selection})} />}
+        {data && data.form === "tax" && shop && <TaxForm key={shop} shop={shop} data={data} onSaved={() => setReload((x) => x + 1)} />}
         {data?.switch && data.key === tab && shop && <div className="row tab-switch"><b>{data.switch.title}:</b>
           {data.switch.options.map(([v, t]) => <label key={v}><input type="radio" name={data.switch!.key} checked={data.switch!.value === v}
             onChange={() => api.setPref(shop, data.switch!.key, { mode: v }).then(() => setReload((x) => x + 1))} /> {t}</label>)}</div>}
@@ -913,15 +971,19 @@ export default function App() {
           <LayoutEditor key={`${shop}:${data.layout_editor}`} shop={shop} presetsEnabled={true} data={data} onSave={(v) => api.setPref(shop, data.layout_editor!, v).then(() => setReload((x) => x + 1))} />
         )}
         {data && data.layout !== "sheet" && !data.form && !data.custom && !data.plain && <ChartPanel data={data} dark={theme === "dark"} />}
-        {tab === "home" && data?.home && shop && <HomeTasks key={`tasks:${shop}`} shop={shop} />}
-        {tab === "home" && wsId && <HomeCalendar key={`calendar-due:${wsId}:${me.user.id}`} wsId={wsId} onOpen={day => { setCalendarDay(day); setPage("calendar"); }} />}
-        {tab === "home" && data?.home && shop && <HomeAI key={`reports:${shop}`} shop={shop} />}
         {tab === "home" && data?.home && <Home data={data} hideChg={hideChg} />}
+        {tab === "home" && data?.home && shop && <HomeTasks key={`tasks:${shop}`} shop={shop} />}
+        {tab === "home" && data?.home && shop && <HomeAI key={`reports:${shop}`} shop={shop} />}
+        {tab === "home" && wsId && <HomeCalendar key={`calendar-due:${wsId}:${me.user.id}`} wsId={wsId} onOpen={day => { setCalendarDay(day); setPage("calendar"); }} />}
+        {shop && isDm && data?.custom === "detmir_board" && data.key === tab &&
+          <DetmirBoard key={JSON.stringify([shop,effectiveNm,from,to])} data={data} shop={shop} me={me.user.id}
+            canEdit={["editor","admin","owner"].includes(me.shops.find(s=>s.id===shop)?.role || "")}
+            onSaved={()=>setReload(x=>x+1)} />}
         {shop && data?.custom === "actions" && data.key === tab && <ActionsBoard enableCharts={true} shop={shop} nm={nm} only={staffOnly}
           shops={me.shops.filter((x) => x.workspace_id === wsId).map((x) => ({ id: x.id, title: x.title || x.name }))} />}
         {shop && data?.custom === "query_heatmap" && data.key === tab && <QueryHeatmap key={`${shop}:${effectiveNm}`} shop={shop} nm={effectiveNm} />}
         {shop && data?.custom === "jam_deep" && data.key === tab && <JamDeep key={`${shop}:${data.jam_deep?.nm_id}:${data.jam_deep?.from}:${data.jam_deep?.to}`} shop={shop} data={data} />}
-        {shop && data?.custom === "prices" && data.key === tab && <PriceLab shop={shop} />}
+        {shop && data?.custom === "prices" && data.key === tab && <PriceLab key={shop} shop={shop} selected={effectiveNm} allowSend={true} wb={!isOz && !isYm} />}
         {shop && data?.custom === "competitors" && data.key === tab && <Competitors shop={shop} from={from} to={to} />}
         {shop && data?.custom === "insights" && data.key === tab && <Insights shop={shop} staff={staffSel} />}
         {shop && data?.custom === "planning" && data.key === tab && <Planning shop={shop} />}
@@ -937,14 +999,14 @@ export default function App() {
         {shop && data?.custom === "promo" && data.key === tab && <Promo shop={shop} nm={nm} only={staffOnly} />}
         {shop && data?.custom === "hypotheses" && data.key === tab && <Hypotheses shop={shop} />}
         {shop && data?.custom === "seo" && data.key === tab && <Seo shop={shop} nm={nm} />}
-        {data && !data.custom && !data.home && !loading && !data.rows.length && data.empty && <div className="hint">{data.empty}</div>}
+        {data && tab!=="dm_files" && !data.custom && !data.home && !loading && !data.rows.length && data.empty && <div className="hint">{data.empty}</div>}
         {data && AD_TABS[data.key] && tab === data.key && <div className="hint">👇 Нажмите на кампанию — ниже откроется подробно: {AD_TABS[data.key].map((x) => x[1].slice(3).toLowerCase()).join(" и ")} со статистикой за период.</div>}
-        {shop && data && isCost && tab === data.key && <CostBar shop={shop} total={data.rows.length} missing={data.rows.filter((r) => r.cost == null).length}
+        {shop && data && isCost && tab === data.key && (tab!=="dm_cost" || ["editor","admin","owner"].includes(me.shops.find(s=>s.id===shop)?.role || "")) && <CostBar detmir={tab==="dm_cost"} shop={shop} total={data.rows.length} missing={data.rows.filter((r) => r.cost == null).length}
           onlyMissing={costMissing} setOnlyMissing={setCostMissing} onDone={() => setReload((x) => x + 1)} />}
         {data && partial && !data.custom && <div className="page-bar hint">Показаны {data.rows.length} из {data.rows_total} строк (ИТОГО — по всем; сортировка по столбцу — по всем строкам).
           <button disabled={loading} onClick={() => setPageLimit(data.rows.length + 100)}>Показать ещё 100</button>
           <button disabled={loading} onClick={() => setPageLimit(-1)}>Показать все</button></div>}
-        <div ref={gridBox} className={"grid cols-" + colMode} style={data?.home || data?.custom ? { display: "none" } : data && AD_TABS[data.key] ? { height: "45vh", minHeight: 300 } : undefined}>
+        <div ref={gridBox} className={"grid cols-" + colMode} style={tab==="dm_files" || data?.home || data?.custom ? { display: "none" } : data && AD_TABS[data.key] ? { height: "45vh", minHeight: 300 } : undefined}>
           <AgGridReact ref={gridRef} key={colMode + (stacked ? "s" : "") + trend} theme={gridTheme}
             onSortChanged={(e) => {   // часть строк: сортирует сервер по всем строкам
               if (!partial && !srvSort) return;
@@ -955,6 +1017,10 @@ export default function App() {
             defaultColDef={defCol} enableCellTextSelection
             suppressColumnVirtualisation={colMode === "auto"} /* «по содержимому»: мерить и столбцы за краем экрана (телефон, Example 20.10) */
             onCellValueChanged={(e) => {
+              if (data?.key==="dm_cost" && shop && e.colDef.field==="cost") {
+                http.put(`/api/shops/${shop}/detmir/cost`,{product_id:e.data.product_id,variant:e.data.variant,valid_from:data.as_of || to,cost:e.newValue})
+                  .catch(x=>setErr(x.message)).finally(()=>setReload(x=>x+1));
+              }
               if ((data?.key === "cost" || data?.key === "oz_cost") && shop && e.colDef.field === "group_name")
                 api.setGroup(shop, Number(e.data.nm_id), String(e.newValue ?? "")).then(() => setErr("")).catch((x) => setErr("Не сохранилось: " + x.message));
               if (data?.key === "unit_wb" && shop && (e.colDef.field === "marking" || e.colDef.field === "extra")) {

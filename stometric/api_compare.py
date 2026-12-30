@@ -268,13 +268,20 @@ AI_RULES = """Ты аналитик Wildberries в сервисе AI-100metric. 
 какие частотные запросы стоит добрать; 4) «Что сделать:» 3–5 действий. Только цифры из JSON, ничего не придумывай."""
 
 
-def _user_key(c, u) -> str | None:
+def _shop_route(c, u, nm_ids=()):
     from . import aireport, auth
-    for s in auth.shops_for(c, u):
-        key = aireport.shop_key(c, s["id"], u["id"])
+    shops = auth.shops_for(c, u)
+    matching = set()
+    if nm_ids and shops:
+        matching = {row["account_id"] for row in c.execute(
+            "SELECT DISTINCT account_id FROM nomenclature WHERE account_id=ANY(%s) AND nm_id=ANY(%s)",
+            ([shop["id"] for shop in shops], list(nm_ids)),
+        ).fetchall()}
+    for shop in sorted(shops, key=lambda shop: shop["id"] not in matching):
+        key = aireport.shop_key(c, shop["id"], u["id"])
         if key:
-            return key
-    return None
+            return shop["id"], key
+    return None, None
 
 
 def _my_nm(c, user_id: int, nm_ids: list[int]) -> int | None:
@@ -288,7 +295,7 @@ def _my_nm(c, user_id: int, nm_ids: list[int]) -> int | None:
     return r and r["nm_id"]
 
 
-def write_ai(c, r: dict, viewer_id: int, key: str, store: str = "auto") -> str:
+def write_ai(c, r: dict, viewer_id: int, key: str, store: str = "auto", *, shop=None) -> str:
     """ИИ-разбор сравнения по правилам AI_RULES. Автор — первая карточка «наша»; другой человек — если в сравнении есть его артикул,
     разбор с позиции этой карточки, иначе на равных. store: auto — автору в сравнение, добавившему — в comparison_saved."""
     from . import aireport
@@ -305,13 +312,21 @@ def write_ai(c, r: dict, viewer_id: int, key: str, store: str = "auto") -> str:
                             weak="где первая карточка проигрывает с цифрами" if own else "сильные и слабые стороны каждой карточки с цифрами")
     top_q = sorted(d.get("queries") or [], key=lambda q: -(q.get("freq") or 0))[:120]
     payload = {"period": d.get("period"), "prev_period": d.get("prev_period"), "cards": d.get("cards"), "queries_top": top_q}
-    text = aireport.complete(key, rules, json.dumps(payload, ensure_ascii=False, default=str), 1400)
-    if r["user_id"] == viewer_id:
-        c.execute("UPDATE card_comparisons SET ai_text=%s, ai_model=%s WHERE id=%s", (text, aireport.model_name(key), r["id"]))
-    else:
-        c.execute("UPDATE comparison_saved SET ai_text=%s, ai_model=%s WHERE user_id=%s AND comparison_id=%s",
-                  (text, aireport.model_name(key), viewer_id, r["id"]))
-    c.commit()
+    from .platform_agents import AgentAlreadyStarted, for_route
+    try:
+        with for_route(key, c, shop, "competitors", "comparison", actor_id=viewer_id,
+                       target=f"{viewer_id}:{r['id']}", subject={"comparison_id": r["id"]}) as agent:
+            text = aireport.complete(key, rules, json.dumps(payload, ensure_ascii=False, default=str), 1400)
+            if r["user_id"] == viewer_id:
+                c.execute("UPDATE card_comparisons SET ai_text=%s, ai_model=%s WHERE id=%s", (text, aireport.model_name(key), r["id"]))
+            else:
+                c.execute("UPDATE comparison_saved SET ai_text=%s, ai_model=%s WHERE user_id=%s AND comparison_id=%s",
+                          (text, aireport.model_name(key), viewer_id, r["id"]))
+            c.commit()
+            if agent:
+                agent.result({"comparison_id": r["id"]})
+    except AgentAlreadyStarted as error:
+        raise HTTPException(409, str(error)) from error
     return text
 
 
@@ -338,17 +353,17 @@ def _auto_ai(cid: int, user_id: int) -> None:
     with db.connect() as c:
         try:
             u = c.execute("SELECT * FROM users WHERE id=%s", (user_id,)).fetchone()
-            key = _user_key(c, u)
             r = c.execute("SELECT * FROM card_comparisons WHERE id=%s", (cid,)).fetchone()
+            shop, key = _shop_route(c, u, r["nm_ids"] if r else ())
             if not key or not r:
                 return
             if r["user_id"] == user_id:
                 if not r["ai_text"]:
-                    write_ai(c, r, user_id, key)
+                    write_ai(c, r, user_id, key, shop=shop)
             else:
                 sv = c.execute("SELECT ai_text FROM comparison_saved WHERE user_id=%s AND comparison_id=%s", (user_id, cid)).fetchone()
                 if sv and not sv["ai_text"]:
-                    write_ai(c, r, user_id, key)
+                    write_ai(c, r, user_id, key, shop=shop)
         except Exception:                
             import traceback
             traceback.print_exc()
@@ -364,12 +379,12 @@ def ai(cid: int, u=Depends(current_user), c=Depends(conn)):
         raise HTTPException(404, "Сравнение не найдено")
     if not _is_client(c, u):
         raise HTTPException(403, "ИИ-разбор по сравнению — для клиентов AI-100metric: подключите магазин в «Настройках аккаунта»")
-    key = _user_key(c, u)
+    shop, key = _shop_route(c, u, r["nm_ids"])
     if not key:
         plans = {w["plan"] for w in auth.workspaces_for(c, u)}
         raise HTTPException(400, "Нейросеть сервиса ещё подключается — ИИ-разбор по тарифу «Наша нейросеть» заработает в ближайшее время."
                             if "ai" in plans else "Нужен ключ нейросети («Настройки аккаунта» → «Нейросеть») или тариф «Наша нейросеть»")
-    return {"ai_text": write_ai(c, r, u["id"], key), "ai_model": aireport.model_name(key)}
+    return {"ai_text": write_ai(c, r, u["id"], key, shop=shop), "ai_model": aireport.model_name(key)}
 
 
 def for_shop_home(c, shop: int) -> dict | None:

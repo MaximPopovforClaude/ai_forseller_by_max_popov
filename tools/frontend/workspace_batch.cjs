@@ -26,7 +26,7 @@ const board=(shop,url='')=>({days:['2026-11-13','2026-11-12'],month:'2026-11-01'
  {id:123,kind:'other',value:'Ручная пометка',who:'Тест',user_id:99,created_at:'2026-11-14T08:15:00Z'}]},
  ...(url.includes('ad_metrics=true')?{ad_metrics:{'2026-11-13':Object.fromEntries(['all','cpm','cpc','search','prk'].map(key=>[key,
    {campaigns:2,spent:25,budget:900,daily_limit:1000,campaign_spent:100,usage_limit:.1,usage_balance:.1,bids:{cpm:100,cpc:5},partial:['budget'],observed_at:['2026-11-13T12:00:00Z']}]))}}:{}),
- ...(url.includes('prices=true')?{price_spp_days:{'2026-11-13':864.49,'2026-11-12':null}}:{}),
+ ...(url.includes('prices=true')?{price_before_spp_days:{'2026-11-13':910.25,'2026-11-12':null},price_spp_days:{'2026-11-13':864.49,'2026-11-12':null}}:{}),
  ...(url.includes('ads=true')?{ads:{'2026-11-13':{all:100,ark:100,prk:0,search:100,rec:0,osum:1000}}}:{}),
  stock_wb:25,stock_fbs:3,stock:28,price:1000,price_spp:800,margin_pct:.2,rating:4.8,orders_avg:11,stock_days:2.5,spp:.2,plan:50,drr_orders:.1,drr_buyouts:.15,conv_cart:.1,conv_order:.2}]});
 const list={mine:[{id:5,nm_ids:[],photos:{},brands:{},period_from:'2026-11-01',period_to:'2026-11-10'}],team:[],saved:[],subs:[],seen:[],quota:{shared:0,allowed:0,used:0,left:0},client:true};
@@ -34,7 +34,7 @@ const http={get:async url=>{calls.push(url);
  if(url.includes('/manager/board')){const shop=Number(url.split('/')[3]);if(blockShop7&&shop===7)return new Promise(r=>resolveOld=r);
   const b=board(shop,url);if(extraRows)b.rows.push({...b.rows[0],nm_id:shop*10+1,vendor_code:'DEEP-ONLY',
    actions:{'2026-11-13':[{id:'deep',kind:'auto:ad_kw_bid',auto:true,value:'Скрытый ключ'}]}});return b}
- if(url.includes('/manager/charts')){const shop=Number(url.split('/')[3]);return {days:['2026-11-12','2026-11-13'],price_label:'Цена с СПП, ₽',note:'test sources',rows:{[shop*10]:{orders:[1,2],buyouts:[0,1],ads:[30,40],price_spp:[null,800],profit:[10,-20]}}}}
+ if(url.includes('/manager/charts')){const shop=Number(url.split('/')[3]);return {days:['2026-11-12','2026-11-13'],price_label:'Цена с СПП, ₽',note:'test sources',rows:{[shop*10]:{orders:[1,2],buyouts:[0,1],ads:[30,40],price_before_spp:[null,910.25],price_spp:[null,800],profit:[10,-20]}}}}
  if(url==='/api/compare/mine')return list;
  if(url==='/api/compare/5')throw Error('Не найден тестовый отчёт');
  throw Error(url);
@@ -45,10 +45,9 @@ function load(file){if(modules.has(file))return modules.get(file).exports;
  new Function('require','module','exports',code)(name=>{
   if(name==='react')return React;if(name==='react/jsx-runtime')return require(path.join(deps,name));
   if(name==='./api')return{http,api:{}};
-  if(name==='./ReviewPointsImport')return load('ReviewPointsImport');
   if(name==='./Logo')return{Logo:()=>h('i',null,'logo')};if(name==='./PhotoFunnel')return{Slides:()=>null};
   if(name==='echarts-for-react')return{__esModule:true,default:()=>null};
-  if(name==='./ActionSparks')return load('ActionSparks');if(name==='./ActionDayCell')return load('ActionDayCell');throw Error(name);
+  if(name==='./DaySpark')return load('DaySpark');if(name==='./ActionSparks')return load('ActionSparks');if(name==='./ActionDayCell')return load('ActionDayCell');throw Error(name);
  },mod,mod.exports);return mod.exports;}
 const box=document.body.appendChild(document.createElement('main')),root=createRoot(box),warnings=[];
 const old=console.error;console.error=(...args)=>{warnings.push(args.join(' '));old(...args)};
@@ -85,18 +84,26 @@ const click=async(n)=>{assert.ok(n);flushSync(()=>props(n).onClick());await sett
  const displayCalls=calls.length;
  await change(check('графики за 30 дней'),{checked:true});
  assert.equal(calls.length,displayCalls,'showing charts only uses the prepared response');
- assert.equal(store.get('act_charts'),'1');assert.equal(nodes().filter(n=>props(n).role==='img').length,5);
+ assert.equal(store.get('act_charts'),'1');const charts=nodes().filter(n=>props(n).role==='img');
+ assert.deepEqual(charts.map(n=>props(n)['aria-label']),['Заказы, шт.','Выкупы, шт.','Цена до СПП, ₽','Цена с СПП, ₽','Рекламный бюджет, ₽','Прибыль расчётная, ₽']);
+ assert.ok(charts.every(n=>props(n).width===150));
+ const circles=nodes().filter(n=>props(n).cx!=null);assert.deepEqual(circles.map(n=>props(n).cx),[112.5,112.5]);
+ assert.equal(nodes().filter(n=>props(n).x===75.5&&props(n).width===74).length,4);
  assert.equal(nodes().find(n=>n.tagName==='THEAD').textContent,'АртикулКлючевые данныеГрафики · 30 дней13.11пт12.11чт');
  await click(button('План продаж на ноябрь, шт'));
  const input=nodes().find(n=>props(n)['aria-label']==='План SHOP-7');assert.ok(input);
  flushSync(()=>props(input).onBlur({target:{value:'60'}}));await settle();
  assert.deepEqual(writes,[['/api/shops/7/nm_plan',{nm_id:70,month:'2026-11-01',qty:60}]]);
  await change(check('ключевые данные'),{checked:false});assert.equal(nodes().filter(n=>props(n).className==='action-key-item').length,0);
- assert.equal(nodes().filter(n=>props(n).role==='img').length,5,'independent chart visibility');
+ assert.equal(nodes().filter(n=>props(n).role==='img').length,6,'independent chart visibility');
  await change(check('графики за 30 дней'),{checked:false});assert.equal(nodes().filter(n=>props(n).role==='img').length,0);
  const optionCalls=calls.length;
  await change(check('цена с СПП по дням'),{checked:true});assert.equal(store.get('act_day_prices'),'1');
  assert.deepEqual(nodes().filter(n=>props(n).className==='hint action-day-price').map(n=>n.textContent),['Цена с СПП: 864 ₽','Цена с СПП: —']);
+ await change(check('цена до СПП по дням'),{checked:true});
+ assert.ok(box.textContent.includes('Цена с СПП: 864 ₽'));
+ assert.ok(box.textContent.includes('Цена до СПП: 910,25 ₽'));assert.ok(box.textContent.includes('Цена до СПП: —'));
+ assert.equal(store.get('act_day_price_before_spp'),'1');
  assert.equal(calls.length,optionCalls,'price visibility never reloads the board');
  await change(check('общий'),{checked:true});assert.equal(store.get('act_drr'),'all');
  assert.equal(calls.length,optionCalls,'first DRR checkbox also uses existing data');assert.ok(box.textContent.includes('ДРР 10%'));
@@ -106,6 +113,8 @@ const click=async(n)=>{assert.ok(n);flushSync(()=>props(n).onClick());await sett
  await change(check('общий'),{checked:false});await change(check('общий'),{checked:true});
  assert.equal(calls.length,optionCalls,'all DRR combinations are local');
  await change(check('цена с СПП по дням'),{checked:false});assert.ok(box.textContent.includes('ДРР 10%'),'DRR independent');
+ assert.ok(box.textContent.includes('Цена до СПП: 910,25 ₽'),'gross price independent of net price');
+ await change(check('цена до СПП по дням'),{checked:false});
  assert.equal(nodes().filter(n=>props(n).className==='hint action-day-price').length,0);
  await click(button('Показать статистику РК'));assert.equal(store.get('act_ad_stats'),'1');
  assert.ok(calls.at(-1).includes('ad_metrics=true'));assert.ok(box.textContent.includes('900* / 25 / 1 000 / 10% / 100 / 5'));
@@ -137,7 +146,8 @@ const click=async(n)=>{assert.ok(n);flushSync(()=>props(n).onClick());await sett
  assert.ok(box.textContent.includes('DEEP-ONLY'));await change(check('только с действиями'),{checked:true});
  assert.ok(!box.textContent.includes('DEEP-ONLY'),'filter considers only visible changes');
  await click(button('Показать глубокие изменения РК'));assert.ok(box.textContent.includes('DEEP-ONLY'));
- await change(check('цена с СПП по дням'),{checked:true});extraRows=false;
+ await change(check('цена с СПП по дням'),{checked:true});
+ await change(check('цена до СПП по дням'),{checked:true});extraRows=false;
  flushSync(()=>root.render(null));blockShop7=true;
  await render(ActionsBoard,{shop:7,shops:[{id:7,title:'One'}]});assert.ok(resolveOld);
  await render(ActionsBoard,{shop:8,shops:[{id:8,title:'Two'}]});assert.ok(box.textContent.includes('SHOP-8'));
@@ -145,10 +155,11 @@ const click=async(n)=>{assert.ok(n);flushSync(()=>props(n).onClick());await sett
  assert.ok(props(check('цена с СПП по дням')).checked,'daily price preference survives remount');
  assert.ok(button('Скрыть статистику РК'),'advertising preference survives shop change');
  resolveOld(board(7));await settle();assert.ok(!box.textContent.includes('SHOP-7'),'late old-shop response ignored');
- assert.equal(nodes().filter(n=>props(n).className==='hint action-day-price').length,2);
+ assert.ok(props(check('цена до СПП по дням')).checked);
+ assert.equal(nodes().filter(n=>props(n).className==='hint action-day-price').length,4);
  await render(ActionsBoard,{shop:9,shops:[{id:9,title:'Ozon'}]});
  assert.equal(nodes().filter(n=>props(n).className==='hint action-day-price').length,0,'WB price is not claimed for Ozon');
- assert.ok(!box.textContent.includes('цена с СПП по дням'));
+ assert.ok(!box.textContent.includes('цена с СПП по дням'));assert.ok(!box.textContent.includes('цена до СПП по дням'));
  assert.equal(nodes().filter(n=>props(n).className==='action-ad-group').length,0,'WB statistics not claimed for Ozon');
  assert.ok(!button('Скрыть статистику РК'));
  await render(ComparePage,{embedded:true});

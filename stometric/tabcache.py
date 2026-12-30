@@ -21,29 +21,41 @@ BG_TIMEOUT_S = 600
                                                                                   
                                                                                 
 CALC_REVISION = "audit-20261031-1"
-CALC_TABS = {"pnl_real_w", "pnl_real_m", "pnl_nm", "fin_sku", "pnl_alt_m", "pnl_alt_nm", "pnl_alt_nm_m",
+CALC_TABS = {"pnl_tax_compare", "by_months", "dash_nm_months", "pnl_real_w", "pnl_real_m", "pnl_nm", "fin_sku", "pnl_alt_m", "pnl_alt_nm", "pnl_alt_nm_m",
              "rnp_api", "rnp", "unit_wb", "checklist", "checklist_svod", "oz_dash", "oz_svod",
              "v2_day", "v2_week", "v2_month", "v2_unit", "v2_opiu", "v2_check",
              "dash5", "dash_nm", "dash_nm_days", "dash_group", "home"}
-DASHBOARD_TABS = {"dash5", "dash_nm", "dash_nm_days", "dash_group", "home"}
-ORDER_SOURCE_TABS = {"dash5", "dash_nm", "dash_nm_days", "dash_group", "by_days"}
+DASHBOARD_TABS = {"dash_nm_months", "dash5", "dash_nm", "dash_nm_days", "dash_group", "home"}
+ORDER_SOURCE_TABS = {"by_months", "dash_nm_months", "dash5", "dash_nm", "dash_nm_days", "dash_group", "by_days"}
 DASHBOARD_WARM_SELECTIONS = 50
 
 
 def calculation_version(tab: str, data_version: str) -> str:
     version = f"{data_version}|formula:{CALC_REVISION}" if tab in CALC_TABS else data_version
+    if tab in {"pnl_tax_compare", "settings"}:
+        version += "|vat-pairs:20261224-1"
     if tab in {'spp', 'spp_hours'}:
-        version += '|spp-matrix:20261117-1'
+        version += '|spp-matrix:20261205-1'
     if tab in {'rnp', 'rnp_api'}:
-        version += f'|calendar-weeks:20261117-1|day:{today_msk()}'
+        version += f'|calendar-weeks:20261117-1|spark-periods:1|day:{today_msk()}'
     if tab == 'svodwb':
         version += '|svodwb-calendar-tax:20261117-1'
     if tab in {'actions_board_data', 'actions_board_charts', 'actions_board_ads'}:
         version += '|actions-prepared:20261116-1'
     if tab == 'actions_board_data':
-        version += '|keyword-evidence:1|spp-days:1'
+        version += '|keyword-evidence:2|spp-days:2|daily-receipt:1'
+    if tab in {'home', 'oz_dash', 'ym_dash', 'ym_dash_nm', 'ym_dash5'}:
+        version += '|order-profit:20261205-1'
+    if tab == 'home':
+        version += f'|home-orders:wb-funnel-v1|profit-inputs:4|day:{today_msk()}'
+    if tab == 'by_days':
+        version += '|statistics-coverage:1'
+    if tab in {"by_days", "oz_dash", "ym_dash"}:
+        version += "|total-profit-coverage:1"
+    if tab in {"dash5", "dash_nm", "dash_nm_days", "dash_group"}:
+        version += "|profit-coverage:20261215-1"
     if tab in ORDER_SOURCE_TABS:
-        version += "|wb-dashboard-funnel-finance:20261114-2"
+        version += "|wb-dashboard-funnel-finance:20261224-1"
     if tab in {"oz_dash", "v2_day", "v2_week", "v2_month", "home"}:
         version += "|ozon-order-prices:20261109-1"
     if tab in {"abc", "checklist_svod"}:
@@ -74,7 +86,7 @@ def version(c, shop: int) -> str:
     return "|".join(str(v) for v in r.values())
 
 
-USER_TABS = {"svodwb": "svodwb_layout", "pnl_real_w": "pnl_ads", "pnl_real_m": "pnl_ads"}                                                                                         
+USER_TABS = {"pnl_tax_compare": "pnl_ads", "svodwb": "svodwb_layout", "pnl_real_w": "pnl_ads", "pnl_real_m": "pnl_ads"}                                                                                         
 SKIP = {"settings", "exclusions", "mrc", "shelves", "staff", "cost", "oz_cost", "status", "v2_check", "competitors", "comp_monitor", "insights", "rnp", "news", "entry_points", "ext_costs", "promo", "hypotheses", "seo", "jam"}                 
 NOCACHE = {"jam"}                                                                                                              
 SKIP.add('changes')
@@ -101,11 +113,13 @@ def _edits(ver: str) -> str:
     return ver.split("|", 2)[-1]                                    
 
 
-NO_FILTER = {"pnl_real_w", "pnl_real_m", "pnl_alt_m"}                                                                                                                   
+NO_FILTER = {"pnl_tax_compare", "pnl_real_w", "pnl_real_m", "pnl_alt_m"}                                                                                                                   
 
 
 def tab_params(c, key: str, shop_id: int, f: dict) -> dict:
     p = {} if key in NO_FILTER else {k: v for k, v in f.items() if k != "user_id"}
+    if key == 'pnl_tax_compare':
+        p.update(months=f.get('months', 12), scenario=f.get('scenario'))
     if key == 'svodwb':
         p.pop('date_from', None)
         p.pop('date_to', None)

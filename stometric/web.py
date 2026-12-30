@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from . import auth, db, legal
 from .config import today_msk
-from .tabs import BY_KEY, OZ_TABS, TABS, YM_TABS, tabs_for
+from .tabs import DM_TABS, BY_KEY, OZ_TABS, TABS, YM_TABS, tabs_for
 
 DIST = Path(__file__).resolve().parents[1] / "web" / "frontend" / "dist"
 COOKIE = "ais_session"
@@ -187,6 +187,7 @@ def me(u=Depends(current_user), c=Depends(conn)):
             "shops": shops, "workspaces": auth.workspaces_for(c, u),
             "tabs": [{"key": k, "title": t, "group": g, "help": " ".join((fn.__doc__ or "").split())} for k, t, g, fn in TABS],
             "oz_tabs": [{"key": k, "title": t, "group": g, "help": " ".join((fn.__doc__ or "").split())} for k, t, g, fn in OZ_TABS],
+            "dm_tabs": [{"key": k, "title": t, "group": g, "help": fn.__doc__} for k,t,g,fn in DM_TABS],
             "ym_tabs": [{"key": k, "title": t, "group": g, "help": " ".join((fn.__doc__ or "").split())} for k, t, g, fn in YM_TABS],
             "hidden_tabs": u.get("hidden_tabs") or {}, "tabbar": u.get("tabbar") or {}, "gsheet": _gsheet_ready(c),
             "terms_need": legal.need_terms(c, u), "terms_version": legal.VERSION,
@@ -201,8 +202,8 @@ class HiddenIn(BaseModel):
 @app.put("/api/me/tabbar")
 def set_tabbar(body: HiddenIn, u=Depends(current_user), c=Depends(conn)):
     """Свои вкладки в горизонтальной панели — в этом порядке (пусто — все, как раньше)."""
-    if body.mp not in ("wb", "ozon", "ym"):
-        raise HTTPException(400, "Маркетплейс: wb, ozon или ym")
+    if body.mp not in ("wb", "ozon", "ym", "detmir"):
+        raise HTTPException(400, "Неизвестный маркетплейс")
     known = {k for k, *_ in tabs_for(body.mp)}
     keys = list(dict.fromkeys(k for k in body.keys if k in known))
     c.execute("UPDATE users SET tabbar = tabbar || jsonb_build_object(%s::text, %s::jsonb) WHERE id=%s", (body.mp, json.dumps(keys), u["id"]))
@@ -213,8 +214,8 @@ def set_tabbar(body: HiddenIn, u=Depends(current_user), c=Depends(conn)):
 @app.put("/api/me/hidden_tabs")
 def set_hidden_tabs(body: HiddenIn, u=Depends(current_user), c=Depends(conn)):
     """Скрыть вкладки в меню (только у себя). «Главную» скрыть нельзя."""
-    if body.mp not in ("wb", "ozon", "ym"):
-        raise HTTPException(400, "Маркетплейс: wb, ozon или ym")
+    if body.mp not in ("wb", "ozon", "ym", "detmir"):
+        raise HTTPException(400, "Неизвестный маркетплейс")
     known = {k for k, *_ in tabs_for(body.mp)} - {"home"}
     keys = sorted(set(body.keys) & known)
     c.execute("UPDATE users SET hidden_tabs = hidden_tabs || jsonb_build_object(%s::text, %s::jsonb) WHERE id=%s",
@@ -275,6 +276,9 @@ def workspace(ws_id: int, u=Depends(current_user), c=Depends(conn)):
     from .collectors_ozon import AD_COLLECTORS as OZ_AD, FIRST_LOAD as OZ_FIRST
     from .collectors_ym import FIRST_LOAD as YM_FIRST
     for sh in shops:
+        if sh["marketplace"] == "detmir":
+            from .collectors_detmir import FIRST_LOAD as DM_FIRST
+            sh["load_total"] = len(DM_FIRST)
         if sh["marketplace"] == "ym":
             sh["load_total"] = len(YM_FIRST)
         if sh["marketplace"] == "ozon":
@@ -411,11 +415,13 @@ def add_shop(ws_id: int, body: ShopIn, u=Depends(current_user), c=Depends(conn))
     """Новый магазин (кабинет WB / юрлицо) в кабинете — админ и выше. Ключ проверяется и хранится зашифрованным."""
     from . import vault
     _admin_of(c, u, ws_id)
-    if body.marketplace not in ("wb", "ozon", "ym"):
-        raise HTTPException(400, "Маркетплейс: Wildberries, Ozon или Яндекс Маркет")
+    if body.marketplace not in ("wb", "ozon", "ym", "detmir"):
+        raise HTTPException(400, "Неизвестный маркетплейс")
     title = body.title.strip()
     if not 1 <= len(title) <= 80:
         raise HTTPException(400, "Название магазина — от 1 до 80 символов")
+    if body.marketplace == "detmir":
+        return _add_detmir(c, u, ws_id, title, body)
     if body.marketplace == "ozon":
         return _add_ozon(c, u, ws_id, title, body)
     if body.marketplace == "ym":
@@ -438,6 +444,31 @@ def add_shop(ws_id: int, body: ShopIn, u=Depends(current_user), c=Depends(conn))
     c.commit()
     started = _start_first_load(name)
     return {"ok": True, "shop_id": acc["id"], "first_load": started, "warnings": inf["connection_check"]["warnings"]}
+
+
+def _dm_credentials(client_id, token):
+    from . import collectors_detmir, vault
+    from .detmir import SourceError
+    try:
+        collectors_detmir.connect_check(client_id, token)
+    except SourceError as e:
+        raise HTTPException(400, str(e)) from None
+    return vault.encrypt(json.dumps({"client_id":client_id.strip(), "api_key":token.strip()}))
+
+
+def _add_detmir(c, u, ws_id, title, body):
+    import hashlib
+    client_id = (body.client_id or "").strip()
+    enc = _dm_credentials(client_id, body.token)
+    name = f"dm{ws_id}_" + hashlib.sha256(client_id.encode()).hexdigest()[:24]
+    account = c.execute("""INSERT INTO accounts(name,title,token_env,workspace_id,marketplace)
+        VALUES (%s,%s,NULL,%s,'detmir') ON CONFLICT(name) DO NOTHING RETURNING id""",(name,title,ws_id)).fetchone()
+    if not account:
+        raise HTTPException(409, "Этот магазин уже добавлен. Проверьте список магазинов и архив.")
+    c.execute("INSERT INTO dm_connections(account_id,enc) VALUES (%s,%s)", (account["id"],enc))
+    _audit(c,u,ws_id,"shop/add",{"shop":account["id"],"marketplace":"detmir"})
+    c.commit()
+    return {"ok":True,"shop_id":account["id"],"first_load":_start_first_load(name)}
 
 
 def _add_ozon(c, u, ws_id: int, title: str, body: ShopIn):
@@ -509,6 +540,14 @@ def replace_token(shop_id: int, body: TokenIn, u=Depends(current_user), c=Depend
     acc = c.execute("SELECT * FROM accounts WHERE id=%s", (shop_id,)).fetchone()
     if not acc or not auth.can(auth.shop_role(c, u, shop_id), "admin"):
         raise HTTPException(403, "Менять ключ может админ или владелец кабинета")
+    if acc["marketplace"] == "detmir":
+        old = c.execute("SELECT enc FROM dm_connections WHERE account_id=%s FOR UPDATE",(shop_id,)).fetchone()
+        client_id = json.loads(vault.decrypt(old["enc"]))["client_id"]
+        enc = _dm_credentials(client_id, body.token)
+        c.execute("UPDATE dm_connections SET enc=%s,changed_at=now() WHERE account_id=%s",(enc,shop_id))
+        _audit(c,u,acc["workspace_id"],"shop/token",{"shop":shop_id,"marketplace":"detmir"})
+        c.commit()
+        return {"ok":True}
     if acc["marketplace"] == "ym":
         from . import ym
         inf = ym.check(body.token)
@@ -915,11 +954,46 @@ def notify_test(u=Depends(current_user), c=Depends(conn)):
     return {"ok": send_daily(c, u["id"], s["chat_id"], force=True)}
 
 
+class _TaxScenario(BaseModel, extra="forbid", strict=True):
+    regime: str
+    rate: float
+    vat_rate: float = 0
+    vat_deduct_wb: float = 0
+    cost_vat: bool = False
+    vat_mode: Literal["purchase", "sale", "both"] | None = None
+    purchase_vat_rate: float | None = None
+
+
+def _comparison_options(months, encoded):
+    from .tabs.basic import TAX_REGIMES
+    if not 1 <= months <= 12:
+        raise HTTPException(422, "Выберите от 1 до 12 месяцев")
+    if encoded is None:
+        return {"months": months, "scenario": None}
+    try:
+        if len(encoded) > 512:
+            raise ValueError
+        value = _TaxScenario.model_validate_json(encoded)
+        if (value.regime not in TAX_REGIMES or not 0 <= value.rate <= 0.5
+                or not 0 <= value.vat_rate <= 0.3 or not 0 <= value.vat_deduct_wb <= 0.3):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "Проверьте СНО и ставки для сравнения") from None
+    from .vat import validate
+    scenario = value.model_dump(exclude_none=True)
+    try:
+        validate(scenario)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {"months": months, "scenario": scenario}
+
+
 @app.get("/api/shops/{shop_id}/tab/{key}")
 def tab(shop_id: int, key: str, date_from: date | None = None, date_to: date | None = None, nm_ids: str | None = None, group: str | None = None,
         p1_from: date | None = None, p1_to: date | None = None, per_unit: bool = False, campaign: int | None = None,
         limit: int = 0, offset: int = 0, sort: str | None = None, desc: bool = False, staff: str | None = None,
-        u=Depends(current_user), c=Depends(conn), order_source: Literal["funnel", "statistics"] = "funnel"):
+        u=Depends(current_user), c=Depends(conn), order_source: Literal["funnel", "statistics"] = "funnel",
+        pnl_months: int = 12, pnl_scenario: str | None = None):
     if not auth.can(auth.shop_role(c, u, shop_id), "viewer"):
         raise HTTPException(403, "Нет доступа к магазину")
     if key not in BY_KEY:
@@ -929,9 +1003,14 @@ def tab(shop_id: int, key: str, date_from: date | None = None, date_to: date | N
     dt = date_to or today_msk()
     f = {"date_from": date_from or dt - timedelta(days=29), "date_to": dt,
          "nm_ids": [int(x) for x in nm_ids.split(",") if x.strip().isdigit()] if nm_ids else None, "group": group}
-    if key in {"dash5", "dash_nm", "dash_nm_days", "dash_group", "by_days"} and order_source == "statistics":
+    from .tabcache import ORDER_SOURCE_TABS
+    if key == "pnl_tax_compare":
+        f.update(_comparison_options(pnl_months, pnl_scenario))
+    if key in {"by_months", "dash_nm_months"} and f["date_from"] > dt:
+        raise HTTPException(422, "Конец периода раньше начала")
+    if key in ORDER_SOURCE_TABS and order_source == "statistics":
         f["order_source"] = order_source
-    if staff:                                                                                            
+    if staff and key != "pnl_tax_compare":                                                               
         from . import staff as _staff
         f["nm_ids"] = _staff.narrow(c, shop_id, staff, f["nm_ids"])
     if p1_from and p1_to:                                                   
@@ -960,7 +1039,7 @@ def tab(shop_id: int, key: str, date_from: date | None = None, date_to: date | N
     ex = excluded(c, shop_id)
     if ex and res.get("rows") and isinstance(res["rows"][0], dict) and "nm_id" in res["rows"][0]:                                    
         res = {**res, "rows": [r for r in res["rows"] if r.get("nm_id") not in ex]}
-    if staff and key in {"pnl_real_w", "pnl_real_m", "pnl_alt_m"}:
+    if staff and key in {"pnl_real_w", "pnl_real_m", "pnl_alt_m", "pnl_tax_compare"}:
         res = {**res, "note": "Этот финансовый отчёт показывает весь магазин: общие удержания и налог не распределяются по менеджерам. Для выборки используйте PnL по артикулам. " + (res.get("note") or "")}
     res = _page(res, limit, offset, sort, desc)
     return JSONResponse(jsonable_encoder({"key": key, "title": BY_KEY[key][1], "filters": {k: str(v) if v else None for k, v in f.items()},
@@ -971,27 +1050,43 @@ def tab(shop_id: int, key: str, date_from: date | None = None, date_to: date | N
 def tab_xlsx(shop_id: int, key: str, date_from: date | None = None, date_to: date | None = None, nm_ids: str | None = None, group: str | None = None,
              p1_from: date | None = None, p1_to: date | None = None, per_unit: bool = False, campaign: int | None = None,
              sort: str | None = None, desc: bool = False, staff: str | None = None, cols: str | None = None,
-             u=Depends(current_user), c=Depends(conn), order_source: Literal["funnel", "statistics"] = "funnel"):
+             u=Depends(current_user), c=Depends(conn), order_source: Literal["funnel", "statistics"] = "funnel",
+             pnl_months: int = 12, pnl_scenario: str | None = None):
     """Self-hosted application component."""
     from urllib.parse import quote
-    body, name = _xlsx(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, sort, desc, staff, cols, u, c, order_source=order_source)
+    body, name = _xlsx(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, sort, desc, staff, cols, u, c, order_source=order_source,
+                       pnl_months=pnl_months, pnl_scenario=pnl_scenario)
     return Response(body, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f"attachment; filename=\"export.xlsx\"; filename*=UTF-8''{quote(name)}",
                              "Cache-Control": "no-store"})
 
 
-def _xlsx(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, sort, desc, staff, cols, u, c, *, order_source="funnel") -> tuple[bytes, str]:
+def _xlsx(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, sort, desc, staff, cols, u, c, *, order_source="funnel", pnl_months=12, pnl_scenario=None) -> tuple[bytes, str]:
     from . import export
-    r = tab(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, -1, 0, sort, desc, staff, u=u, c=c, order_source=order_source)
+    r = tab(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, -1, 0, sort, desc, staff, u=u, c=c, order_source=order_source,
+                       pnl_months=pnl_months, pnl_scenario=pnl_scenario)
     res = json.loads(r.body)
-    if res.get("custom") or not res.get("columns"):
+    if key == "dm_actions" and res.get("custom") == "detmir_board":
+        from .tabs.detmir_fbo import board_export
+        res = board_export(res)
+    elif res.get("custom") or not res.get("columns"):
         raise HTTPException(400, "Эту вкладку выгрузить пока нельзя — это не таблица")
     acc = c.execute("SELECT coalesce(title, name) t FROM accounts WHERE id=%s", (shop_id,)).fetchone()
+    shop_title = acc["t"] if acc else str(shop_id)
     dt = date_to or today_msk()
-    name = export.filename(acc["t"] if acc else str(shop_id), res["title"], date_from or dt - timedelta(days=29), dt)
+    df = date_from or dt - timedelta(days=29)
+    title = res["title"]
+    if key == "dm_fbo_sku_days" and res.get("layout") == "sheet":
+        dates = [date.fromisoformat(col["field"]) for col in res["columns"] if col["type"] == "rowfmt"]
+        if dates:
+            df, dt = min(dates), max(dates)
+    if key == 'pnl_tax_compare':
+        df = dt = None
     if key == 'svodwb':
         calendar_day = date.fromisoformat(res['calendar_day'])
-        name = export.filename(acc['t'] if acc else str(shop_id), f"{res['title']} на {calendar_day:%d.%m.%Y}", None, None)
+        title = f"{title} на {calendar_day:%d.%m.%Y}"
+        df = dt = None
+    name = export.filename(shop_title, title, df, dt)
     return export.build(res, [x for x in (cols or "").split(",") if x], res["title"]), name
 
 
@@ -1007,12 +1102,14 @@ def _gsheet_ready(c) -> bool:
 def tab_gsheet(shop_id: int, key: str, date_from: date | None = None, date_to: date | None = None, nm_ids: str | None = None, group: str | None = None,
                p1_from: date | None = None, p1_to: date | None = None, per_unit: bool = False, campaign: int | None = None,
                sort: str | None = None, desc: bool = False, staff: str | None = None, cols: str | None = None,
-               u=Depends(current_user), c=Depends(conn), order_source: Literal["funnel", "statistics"] = "funnel"):
+               u=Depends(current_user), c=Depends(conn), order_source: Literal["funnel", "statistics"] = "funnel",
+               pnl_months: int = 12, pnl_scenario: str | None = None):
     """Вкладка → новая Google Таблица в папке выгрузок (Диск владельца сервиса), доступ — на почту пользователя."""
     from . import gdrive
     if not gdrive.ready(c):
         raise HTTPException(400, "Выгрузка в Google Таблицы ещё не подключена")
-    body, name = _xlsx(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, sort, desc, staff, cols, u, c, order_source=order_source)
+    body, name = _xlsx(shop_id, key, date_from, date_to, nm_ids, group, p1_from, p1_to, per_unit, campaign, sort, desc, staff, cols, u, c, order_source=order_source,
+                       pnl_months=pnl_months, pnl_scenario=pnl_scenario)
     from datetime import datetime
     from zoneinfo import ZoneInfo
     try:
@@ -1032,7 +1129,7 @@ PAGE = 100
 def _page(res: dict, limit: int, offset: int, sort: str | None, desc: bool) -> dict:
     """Большая таблица: сортировка по всем строкам на сервере, отдаём страницу; ИТОГО — по всем строкам (суммы ₽ и штук)."""
     rows = res.get("rows") or []
-    if res.get("custom") == "jam_deep" or res.get("layout") == "sheet" or res.get("editable") or not rows or not isinstance(rows[0], dict) or (len(rows) <= PAGE_FROM and not limit):
+    if res.get("custom") in ("jam_deep", "detmir_board") or res.get("layout") == "sheet" or res.get("editable") or not rows or not isinstance(rows[0], dict) or (len(rows) <= PAGE_FROM and not limit):
         return res
     if sort and sort in rows[0]:
         num = all(isinstance(r.get(sort), (int, float)) or r.get(sort) is None for r in rows[:200])
@@ -1136,6 +1233,8 @@ class TaxIn(BaseModel):
     vat_rate: float = 0
     vat_deduct_wb: float = 0
     cost_vat: bool = False
+    vat_mode: Literal["purchase", "sale", "both"] | None = None
+    purchase_vat_rate: float | None = None
     valid_from: date | None = None
 
 
@@ -1147,16 +1246,27 @@ def set_tax(shop_id: int, body: TaxIn, u=Depends(current_user), c=Depends(conn))
         raise HTTPException(403, "Менять СНО может админ кабинета или владелец")
     if body.regime not in TAX_REGIMES or not (0 <= body.rate <= 0.5) or not (0 <= body.vat_rate <= 0.3) or not (0 <= body.vat_deduct_wb <= 0.3):
         raise HTTPException(400, "Проверьте значения: ставки — доли (8 % = 0.08)")
+    from .vat import validate
+    settings = body.model_dump(mode="json")
+    try:
+        validate(settings)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    mode = settings.get("vat_mode")
+    if mode and not c.execute("SELECT 1 FROM accounts WHERE id=%s AND marketplace='wb'", (shop_id,)).fetchone():
+        raise HTTPException(400, "Эти параметры НДС доступны в магазинах Wildberries")
     vf = body.valid_from or today_msk().replace(day=1)
-    c.execute("""INSERT INTO tax_settings(account_id,valid_from,regime,rate,vat_rate,vat_deduct_wb,cost_vat) VALUES (%s,%s,%s,%s,%s,%s,%s)
+    c.execute("""INSERT INTO tax_settings(account_id,valid_from,regime,rate,vat_rate,vat_deduct_wb,cost_vat,vat_mode,purchase_vat_rate)
+                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                  ON CONFLICT (account_id,valid_from) DO UPDATE SET regime=EXCLUDED.regime, rate=EXCLUDED.rate,
-                 vat_rate=EXCLUDED.vat_rate, vat_deduct_wb=EXCLUDED.vat_deduct_wb, cost_vat=EXCLUDED.cost_vat""",
-              (shop_id, vf, body.regime, body.rate, body.vat_rate, body.vat_deduct_wb, body.cost_vat))
+                 vat_rate=EXCLUDED.vat_rate, vat_deduct_wb=EXCLUDED.vat_deduct_wb, cost_vat=EXCLUDED.cost_vat,
+                 vat_mode=EXCLUDED.vat_mode, purchase_vat_rate=EXCLUDED.purchase_vat_rate""",
+              (shop_id, vf, body.regime, body.rate, body.vat_rate, body.vat_deduct_wb, body.cost_vat,
+               mode, settings.get("purchase_vat_rate")))
     c.execute("INSERT INTO audit_log(user_id,workspace_id,action,details) SELECT %s, workspace_id, 'tax', %s FROM accounts WHERE id=%s",
               (u["id"], json.dumps({"shop": shop_id, **body.model_dump(mode="json"), "valid_from": str(vf)}, ensure_ascii=False), shop_id))
     from .materialize import mark_cost_dirty
-                                                                        
-                                                                                
+                                                                                             
     mark_cost_dirty(c, shop_id, date(2000, 1, 1))
     c.commit()
     return {"ok": True}
@@ -1169,6 +1279,11 @@ def articles(shop_id: int, u=Depends(current_user), c=Depends(conn)):
     if not auth.can(auth.shop_role(c, u, shop_id), "viewer"):
         raise HTTPException(403, "Нет доступа к магазину")
     mp = c.execute("SELECT marketplace FROM accounts WHERE id=%s", (shop_id,)).fetchone()["marketplace"]
+    if mp == "detmir":
+        return c.execute("""SELECT product_id nm_id,string_agg(DISTINCT coalesce(product_code,sku), ', ') vendor_code,
+              max(title) title,NULL::text subject,NULL::text photo,NULL::int orders_30d,NULL::text grp FROM dm_products
+              WHERE account_id=%s AND day=(SELECT max(day) FROM dm_snapshots WHERE account_id=%s)
+              GROUP BY product_id ORDER BY max(title),product_id""",(shop_id,shop_id)).fetchall()
     if mp == "ym":
         return c.execute(
             """SELECT p.market_sku nm_id, p.offer_id vendor_code, p.name title, p.category subject, p.photo, coalesce(o.n, 0) orders_30d, g.group_name grp
@@ -1203,7 +1318,7 @@ def groups(shop_id: int, u=Depends(current_user), c=Depends(conn)):
     own = [{"key": r["group_name"], "title": r["group_name"], "kind": "own"}
            for r in c.execute("SELECT DISTINCT group_name FROM article_groups WHERE account_id=%s ORDER BY 1", (shop_id,))]
     mp = c.execute("SELECT marketplace FROM accounts WHERE id=%s", (shop_id,)).fetchone()["marketplace"]
-    if mp == "ym":
+    if mp in ("ym","detmir"):
         return own
     if mp == "ozon":
         models = c.execute("""SELECT model_id, count(*) n, min(offer_id) vc, max(name) title FROM oz_products
@@ -1266,6 +1381,11 @@ def set_cost(shop_id: int, body: CostIn, u=Depends(current_user), c=Depends(conn
 def _cached(c, key, shop_id, f):
     """Готовый расчёт вкладки из общего кэша (tabcache): свежий — сразу; данные обновились — прошлый сразу + пересчёт фоном."""
     from . import tabcache
+    is_dm = bool(c.execute("SELECT 1 FROM accounts WHERE id=%s AND marketplace='detmir'", (shop_id,)).fetchone())
+    if is_dm != key.startswith("dm_"):
+        raise HTTPException(404, "Вкладка недоступна на этой площадке")
+    if is_dm:
+        return BY_KEY[key][3](c,shop_id,f)
     return tabcache.get(c, shop_id, key, tabcache.tab_params(c, key, shop_id, f), lambda cc: BY_KEY[key][3](cc, shop_id, f))
 
 

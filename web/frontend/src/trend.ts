@@ -19,9 +19,13 @@ export function rowDir(label: string): number {
 /** Пары «столбец → предыдущий период»: соседний справа, того же вида (дни с днями, месяцы с месяцами), не через «изм.». */
 export function trendPairs(cols: Col[]): Record<string, string> {
   const out: Record<string, string> = {};
+  if (cols.some(c => c.field === "alt_total")) {
+    for (const c of cols) if (c.field.startsWith("alt_")) out[c.field] = c.field.slice(4);
+    return out;
+  }
   for (let i = 0; i < cols.length - 1; i++) {
     const a = cols[i], b = cols[i + 1];
-    if (a.type !== "rowfmt" || b.type !== "rowfmt") continue;
+    if (a.type !== "rowfmt" || b.type !== "rowfmt" || a.field === "total") continue;
     if (/^\d{4}-/.test(a.field) && a.field.length !== b.field.length) continue;
     if (/\(по /.test(a.title)) continue;            // неполный текущий месяц не сравниваем 
     out[a.field] = b.field;

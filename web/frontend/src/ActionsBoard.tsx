@@ -1,8 +1,7 @@
-import { ReviewPointsImport } from "./ReviewPointsImport";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { http } from "./api";
 import { ActionSparks, type ActionChartData } from "./ActionSparks";
-import { ActionDayContent, DRR, AD_GROUPS, AD_NOTE, AD_ORDER_NOTE, AD_CLASS_NOTE, PRICE_NOTE, visibleAct, chip, nf1, pct, num,
+import { ActionDayContent, DRR, AD_GROUPS, AD_NOTE, AD_ORDER_NOTE, AD_CLASS_NOTE, PRICE_BEFORE_SPP_NOTE, PRICE_NOTE, visibleAct, chip, actionNote, nf1, pct, num,
   type Kind, type Act, type AdMetric } from "./ActionDayCell";
 
 type Row = {
@@ -13,6 +12,7 @@ type Row = {
   drr_orders: number | null; drr_buyouts: number | null; conv_cart: number | null; conv_order: number | null;
   orders: Record<string, number>; actions: Record<string, Act[]>;
   spp_days?: Record<string, number | null>;
+  price_before_spp_days?: Record<string, number | null>;
   price_spp_days?: Record<string, number | null>;
   ad_metrics?: Record<string, Record<string, AdMetric>>;
   ads?: Record<string, { all: number; ark: number; prk: number; search: number; rec: number; osum: number | null }>;
@@ -26,9 +26,9 @@ type Board = { days: string[]; kinds: Kind[]; rows: Row[]; month: string; me: nu
 const dd = (s: string) => s.slice(8, 10) + "." + s.slice(5, 7);
 const WD = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
 
-function Editor({ targets, kinds, label, day0, existing, me, onClose, onSaved }: {
+export function ActionEditor({ targets, kinds, label, day0, existing, me, onClose, onSaved, readOnly = false }: {
   targets: Target[]; kinds: Kind[]; label: string; day0: string; existing: Act[]; me: number;
-  onClose: () => void; onSaved: () => void;
+  onClose: () => void; onSaved: () => void; readOnly?: boolean;
 }) {
   const shop = targets[0].shop;
   const [day, setDay] = useState(day0);
@@ -42,6 +42,7 @@ function Editor({ targets, kinds, label, day0, existing, me, onClose, onSaved }:
   const items = [...Object.entries(sel).map(([kind, value]) => ({ kind, value: value || null, note: note || null })),
     ...(custom.trim() ? [{ kind: "custom:" + custom.trim(), value: null, note: note || null }] : [])];
   const save = async () => {
+    if (busy || readOnly) return;
     if (!items.length) { setErr("Выберите хотя бы одно действие"); return; }
     setBusy(true);
     try {
@@ -54,25 +55,26 @@ function Editor({ targets, kinds, label, day0, existing, me, onClose, onSaved }:
   };
   return (
     <div className="modal-shade" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") onClose(); if (e.key === "Enter" && e.ctrlKey) save(); }}>
+      <div className="modal" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") onClose(); if (!readOnly && e.key === "Enter" && e.ctrlKey) save(); }}>
         <div className="modal-h"><b>Действия</b> · {label}<button className="x" onClick={onClose}>✕</button></div>
-        <label className="row">Дата <input type="date" value={day} onChange={(e) => setDay(e.target.value)} /></label>
+        <label className="row">Дата <input type="date" disabled={readOnly} value={day} onChange={(e) => setDay(e.target.value)} /></label>
         {have.length > 0 && (
           <div className="ex">
-            {have.map((a) => (
-              <div key={a.id} className="ex-row">
+            {have.map((a) => {
+              const note = actionNote(a);
+              return <div key={a.id} className="ex-row">
                 {chip(a, Object.fromEntries(kinds.map((k) => [k.key, k])), day0)}
-                {a.note && <span className="hint">{a.note}</span>}
+                {note && <span className="hint">{note}</span>}
                 {!a.auto && a.who && <span className="hint">· {a.who}</span>}
-                {!a.auto && a.user_id === me && (
+                {!readOnly && !a.auto && a.user_id === me && (
                   <button className="link" title="Убрать запись" onClick={() => http.del(`/api/shops/${shop}/actions/${a.id}`).then(() => { setHave((h) => h.filter((x) => x.id !== a.id)); onSaved(); })
                     .catch((e) => setErr(e.message))}>убрать</button>
                 )}
-              </div>
-            ))}
+              </div>;
+            })}
           </div>
         )}
-        <div className="kinds">
+        {!readOnly && <><div className="kinds">
           {kinds.map((k) => (
             <button key={k.key} className={"kind" + (k.key in sel ? " on" : "")} style={{ borderColor: k.color, ...(k.key in sel ? { background: k.color, color: "#fff" } : { color: k.color }) }}
               onClick={() => toggle(k.key)}>{k.title}</button>
@@ -97,7 +99,7 @@ function Editor({ targets, kinds, label, day0, existing, me, onClose, onSaved }:
         <div className="modal-f">
           <span className="hint">{targets.length > 1 ? `Запишем для ${targets.length} артикулов` : ""}</span>
           <button disabled={busy} onClick={save}>Записать{items.length > 1 ? ` (${items.length})` : ""}</button>
-        </div>
+        </div></>}
       </div>
     </div>
   );
@@ -134,6 +136,7 @@ export function ActionsBoard({ shop, shops, enableCharts = true, nm = "", only =
     localStorage.setItem("act_kw_views", String(mainAds.views));
   } catch { /* storage unavailable */ } }, [mainAds]);
   const [daySpp, setDaySpp] = useState(() => lsGet("act_day_spp") === "1");
+  const [dayBeforeSpp, setDayBeforeSpp] = useState(() => lsGet("act_day_price_before_spp") === "1");
   const [dayPrices, setDayPrices] = useState(() => lsGet("act_day_prices") === "1");
   const [adStats, setAdStats] = useState(() => lsGet("act_ad_stats") === "1");
   const [adGroups, setAdGroups] = useState(() => (lsGet("act_ad_groups") ?? "all").split(",").filter(k => AD_GROUPS.some(([v]) => v === k)));
@@ -163,9 +166,10 @@ export function ActionsBoard({ shop, shops, enableCharts = true, nm = "", only =
   useEffect(() => { try { localStorage.setItem("act_days", String(days)); localStorage.setItem("act_key", showKey ? "1" : "0");
     localStorage.setItem("act_scope", scope); localStorage.setItem("act_drr", drr.join(",")); } catch { /* нет хранилища */ } }, [days, showKey, scope, drr]);
   useEffect(() => { try {
+    localStorage.setItem("act_day_price_before_spp", dayBeforeSpp ? "1" : "0");
     localStorage.setItem("act_day_spp", daySpp ? "1" : "0");
     localStorage.setItem("act_deep_ads", deepAds ? "1" : "0"); localStorage.setItem("act_day_prices", dayPrices ? "1" : "0");
-  } catch { /* нет хранилища */ } }, [deepAds, dayPrices, daySpp]);
+  } catch { /* нет хранилища */ } }, [deepAds, dayPrices, dayBeforeSpp, daySpp]);
   useEffect(() => {
     let live = true;
     setCharts({});
@@ -204,7 +208,6 @@ export function ActionsBoard({ shop, shops, enableCharts = true, nm = "", only =
   return (
     <div className="board">
       {err && <div className="err">{err} <button onClick={() => load()}>Повторить загрузку</button></div>}
-      {enableCharts && b.can_edit && !many && !oz && <ReviewPointsImport key={shop} shop={shop} refresh={()=>load()} />}
       {b.stale && <div className="hint">Показан готовый расчёт; новые данные обновляются в фоне.</div>}
       <div className="board-bar">
         <input className="q" placeholder="Поиск: артикул, название, предмет" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -228,9 +231,13 @@ export function ActionsBoard({ shop, shops, enableCharts = true, nm = "", only =
         {!oz && <span className="hint" title="ДРР дня = расход на рекламу ÷ сумма заказов артикула за день. АРК — единая ставка, ПРК — ручная (аукцион); поиск — траты по поисковым кластерам, рекомендации — остальное (полки, каталог)">ДРР в ячейках:</span>}
         {!oz && DRR.map(([k, t]) => <label key={k}><input type="checkbox" checked={drr.includes(k)}
           onChange={(e) => setDrr((xs) => e.target.checked ? DRR.map((x) => x[0]).filter((x) => x === k || xs.includes(x)) : xs.filter((x) => x !== k))} /> {t}</label>)}
-        {(!oz || b.rows.some(r => r.mp === "wb")) && <label><input type="checkbox" checked={daySpp} onChange={e=>setDaySpp(e.target.checked)}/> СПП, % по дням</label>}
-        {(!oz || b.rows.some(r => r.mp === "wb")) && <label title={PRICE_NOTE}><input type="checkbox" checked={dayPrices}
-          onChange={e => setDayPrices(e.target.checked)} /> цена с СПП по дням</label>}
+        {(!oz || b.rows.some(r => r.mp === "wb")) && <>
+          <label><input type="checkbox" checked={daySpp} onChange={e => setDaySpp(e.target.checked)} /> СПП, % по дням</label>
+          <label title={PRICE_BEFORE_SPP_NOTE}><input type="checkbox" checked={dayBeforeSpp}
+            onChange={e => setDayBeforeSpp(e.target.checked)} /> цена до СПП по дням</label>
+          <label title={PRICE_NOTE}><input type="checkbox" checked={dayPrices}
+            onChange={e => setDayPrices(e.target.checked)} /> цена с СПП по дням</label>
+        </>}
         {b.rows.some(r => r.mp === "wb") && <button aria-pressed={adStats} onClick={() => setAdStats(x => !x)}>
           {adStats ? "Скрыть" : "Показать"} статистику РК</button>}
         {shops.length > 1 && (
@@ -304,7 +311,7 @@ export function ActionsBoard({ shop, shops, enableCharts = true, nm = "", only =
                     <td key={d} className={"day" + (r.can_edit ? " click" : "")}
                       onClick={() => r.can_edit && setEdit({ t: [{ shop: r.shop_id!, nm: r.nm_id }], label: `${r.vendor_code} · ${dd(d)}`, day: d, existing: acts })}>
                       <ActionDayContent row={r} day={d} kinds={kinds} drr={drr} deepAds={deepAds} mainAds={mainAds}
-                        dayPrices={dayPrices} daySpp={daySpp} adStats={adStats} adGroups={adGroups} adBasis={adBasis} />
+                        dayPrices={dayPrices} dayBeforeSpp={dayBeforeSpp} daySpp={daySpp} adStats={adStats} adGroups={adGroups} adBasis={adBasis} />
                     </td>
                   );
                 })}
@@ -314,7 +321,7 @@ export function ActionsBoard({ shop, shops, enableCharts = true, nm = "", only =
         </table>
       </div>
       {!rows.length && <div className="hint">Нет артикулов по фильтру.</div>}
-      {edit && <Editor targets={edit.t} kinds={b.kinds} label={edit.label} day0={edit.day} existing={edit.existing} me={b.me}
+      {edit && <ActionEditor targets={edit.t} kinds={b.kinds} label={edit.label} day0={edit.day} existing={edit.existing} me={b.me}
         onClose={() => setEdit(null)} onSaved={() => { load(); if (edit.t.length > 1) setPicked(new Set()); }} />}
     </div>
   );

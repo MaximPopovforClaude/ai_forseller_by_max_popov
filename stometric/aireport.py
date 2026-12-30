@@ -143,13 +143,72 @@ def write(key: str, section: str, data: dict, ozon: bool = False) -> str:
     return complete(key, RULES_OZ if ozon else RULES, task + "\n\nJSON:\n" + json.dumps(data, ensure_ascii=False, default=str))
 
 
-def _save(c, shop: int, day, sec: str, title: str, body: str, key: str, data: dict):
+def _save(c, shop: int, day, sec: str, title: str, body: str, key: str, data: dict, versions=None):
     c.execute("""INSERT INTO ai_reports(account_id,day,section,title,body,source,model,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                  ON CONFLICT (account_id,day,section) DO UPDATE SET title=EXCLUDED.title, body=EXCLUDED.body, source=EXCLUDED.source,
                  model=EXCLUDED.model, data=EXCLUDED.data, created_at=now()""",
               (shop, day, sec, title, body, "codex-cli" if key == SUBSCRIPTION else f"{getattr(key, 'provider', 'anthropic')}-api", model_name(key),
                json.dumps(data, ensure_ascii=False, default=str)))
+    if versions is not None:
+        c.execute("UPDATE ai_reports SET rule_versions=%s::jsonb WHERE account_id=%s AND day=%s AND section=%s",
+                  (json.dumps(versions, ensure_ascii=False), shop, day, sec))
     c.commit()
+
+
+def _write_sections(c, shop, key, day, packs, *, ozon=False):
+    """Save independent report sections on separate connections."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import db, platform_agents
+
+    sections = SECTIONS_OZ if ozon else SECTIONS
+    run_id = getattr(c, "_ai_report_run_id", None)
+    identity = platform_agents.context_kwargs(c)
+
+    def write_section(conn, section, data):
+        if run_id is None or key != SUBSCRIPTION:
+            _save(conn, shop, day, section, sections[section][0], write(key, section, data, ozon), key, data)
+            return
+        role = {"competitors": "competitors", "niche": "market", "search": "market"}.get(section, "summary")
+        agent = None
+        try:
+            with platform_agents.execution(
+                shop, role, "reports", **identity, period=day,
+                reference=f"ai_report_runs:{run_id}:{section}", subject={"section": section},
+                lane="interactive" if identity["actor_id"] is not None else "background",
+            ) as agent:
+                body = write(key, section, data, ozon)
+                _save(conn, shop, day, section, sections[section][0], body, key, data, agent.provenance())
+                agent.result({"section": section, "day": day.isoformat()})
+        except Exception as error:
+            if agent is not None and agent.uncertain:
+                raise RuntimeError("uncertain report model execution") from error
+            raise
+
+    def isolated(section, data):
+        with db.connect() as conn:
+            write_section(conn, section, data)
+
+    errors, done = {}, []
+
+    def record(section, operation):
+        try:
+            operation()
+        except Exception as error:                
+            _raise_uncertain(error)
+            errors[section] = "model_failed"
+        else:
+            done.append(section)
+
+    if run_id is not None and key == SUBSCRIPTION:
+        c.commit()
+        with ThreadPoolExecutor(max_workers=min(3, len(packs)), thread_name_prefix="report-agent") as pool:
+            jobs = {section: pool.submit(isolated, section, data) for section, data in packs.items()}
+            for section, job in jobs.items():
+                record(section, job.result)
+    else:
+        for section, data in packs.items():
+            record(section, lambda: write_section(c, section, data))
+    return done, errors
 
 
 def build_ozon(c, shop: int, key: str, weekly: bool) -> dict:
@@ -160,17 +219,7 @@ def build_ozon(c, shop: int, key: str, weekly: bool) -> dict:
     if weekly:
         packs.update({"money": aipack_oz.money_leaks(c, shop, data), "cabinet": _week_pack(cab), "search": aipack_oz.search_pack(c, shop, data)})
     day = today_msk() - timedelta(days=1)
-    done = []
-    errors = {}
-    for sec, pack in packs.items():
-        try:
-            body = write(key, sec, pack, ozon=True)
-        except Exception as e:                
-            _raise_uncertain(e)
-            errors[sec] = "model_failed"
-            continue
-        _save(c, shop, day, sec, SECTIONS_OZ[sec][0], body, key, pack)
-        done.append(sec)
+    done, errors = _write_sections(c, shop, key, day, packs, ozon=True)
     return {"day": str(day), "sections": done, "section_errors": errors}
 
 
@@ -191,7 +240,7 @@ def expected_sections(c, shop: int) -> list[str]:
     if mp != "wb":
         return []
     from . import market
-    return ["day", "money", "cabinet"] + (["competitors", "niche"] if market.shop_token(c, shop) else [])
+    return ["day", "money", "cabinet"] + (["competitors", "niche"] if market.report_token(c, shop) else [])
 
 
 SECTION_ERRORS = {
@@ -332,7 +381,11 @@ def build(c, shop: int, weekly: bool | None = None, *, request_key: str | None =
         run_id = row['id']
         analytics_requests.remember(c, request_key, 'reports', shop, actor, run_id)
         c.commit()                                                      
-        result = _build(c, shop, weekly)
+        c._ai_report_run_id = run_id
+        try:
+            result = _build(c, shop, weekly)
+        finally:
+            del c._ai_report_run_id
         claimed_saved = {s for s in result.get('sections', []) if s in expected}
         stored = c.execute('''SELECT r.section,r.day,r.created_at FROM ai_reports r
             JOIN ai_report_runs job ON job.id=%s AND job.account_id=r.account_id AND job.day=r.day
@@ -386,7 +439,7 @@ def _build(c, shop: int, weekly: bool | None = None) -> dict:
     if weekly:
         packs.update({"money": aipack.money_leaks(c, shop), "cabinet": _week_pack(cab)})
     errors = {}
-    wb = market.shop_token(c, shop) if weekly else None
+    wb = market.report_token(c, shop) if weekly else None
     if wb:
         try:
             m = aipack.market_pack(c, wb, shop)
@@ -397,16 +450,6 @@ def _build(c, shop: int, weekly: bool | None = None) -> dict:
             c.rollback()
             errors["competitors"] = errors["niche"] = market_error(e)
     day = today_msk() - timedelta(days=1)
-    done = []
-    for sec in ("day", "money", "cabinet", "competitors", "niche"):
-        if sec not in packs:
-            continue
-        try:
-            body = write(key, sec, packs[sec])
-        except Exception as e:                
-            _raise_uncertain(e)
-            errors[sec] = "model_failed"
-            continue
-        _save(c, shop, day, sec, SECTIONS[sec][0], body, key, packs[sec])
-        done.append(sec)
+    done, section_errors = _write_sections(c, shop, key, day, packs)
+    errors.update(section_errors)
     return {"day": str(day), "sections": done, "section_errors": errors}

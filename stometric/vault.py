@@ -56,6 +56,8 @@ def ping(token: str) -> str | None:
 
 
 def token_for(c, account: dict) -> str:
+    if account.get("marketplace") == "detmir":
+        raise ValueError("Ключ этого магазина используется только в API Детского мира")
     row = c.execute("SELECT enc FROM account_tokens WHERE account_id=%s", (account["id"],)).fetchone()
     if row:
         return decrypt(row["enc"])

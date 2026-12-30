@@ -3,7 +3,7 @@ const assert=require('node:assert/strict'),vm=require('node:vm');
 const {background,flush,read}=require('./plugin_regression.cjs');
 const request=b=>b.message({type:'api',path:'/api/plugin/me'});
 function popup(mode) {
- const nodes=Object.fromEntries(['who','recst','save','out','tok','rec','stop','now','nowst','auto','platform-host'].map(id=>[id,{textContent:'',value:'',disabled:false}]));
+ const nodes=Object.fromEntries(['who','recst','save','out','tok','rec','stop','now','nowst','auto','platform-host','entryFrom','entryTo','addDates','reorder','dateList','clearDates'].map(id=>[id,{textContent:'',value:'',disabled:false}]));
  nodes['platform-host'].textContent='https://plugin.test';const stored={},pending=[],timers=[];
  const chrome={runtime:{lastError:null,sendMessage(m,cb){
    if(m.type==='rec_state'){cb({on:false});return;}

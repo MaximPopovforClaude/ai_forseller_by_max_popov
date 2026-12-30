@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from . import market, vault
-from .wildbox_mcp import Client, WildboxError, WildboxHTTPError, WildboxNetworkError, MARKET_READS
+from .wildbox_mcp import Client, WildboxError, WildboxHTTPError, WildboxNetworkError, MARKET_READS, V2_MARKET_READS
 
 ACCESS = {"market_read": "Рыночный отчёт доступен для вызова",
           "changes": "Операция изменения. Вызов из аналитики закрыт",
@@ -17,6 +17,12 @@ ACCESS = {"market_read": "Рыночный отчёт доступен для в
 RESULT = {"ok": "Получен ответ", "empty": "Получен пустой результат", "denied": "Wildbox отклонил доступ",
           "limit": "Достигнут лимит Wildbox", "network": "Нет ответа по сети", "rejected": "Запрос отклонён или ответ не распознан"}
 PURPOSE = {
+    "get_tool_reference": "Справочник полей и группировок метода. Сервис использует его при подготовке рыночных отчётов. В помощнике откройте wildbox_help для нужного отчёта.",
+    "get_market_sales": "Показатели продаж на рынке WB за период. Можно отобрать артикулы, продавцов, выдачу или связанные товары.",
+    "get_market_product_queries": "Поисковые запросы выбранного артикула WB за период.",
+    "get_market_seasonality": "Динамика по поисковому запросу между двумя датами с выбором шага.",
+    "seo_keywords": "Текущие SEO-запросы для выбранных артикулов и фильтров.",
+    "seo_suggestions": "Поисковые подсказки для заданной фразы.",
     "get_external_analytics": "Запрашивает внешний рыночный отчёт по выбранной схеме и фильтрам.",
     "get_external_trends": "Возвращает динамику показателей внешней аналитики.",
     "get_article_dynamics": "Показывает динамику показателей товара.",
@@ -194,7 +200,7 @@ def document(snap):
     if cat["source"] == "wildbox_pending":
         lines.append("Ссылка ожидает подключения. Доступно только описание каталога.")
     known = {r.get("call_as", r["name"]) for r in cat["tools"]}
-    missing = sorted(MARKET_READS - known)
+    missing = sorted((MARKET_READS | V2_MARKET_READS) - known)
     if missing:
         lines.extend(["", "Из известных платформе методов в этой выгрузке отсутствуют:", ", ".join(missing)])
     for row in sorted(cat["tools"], key=lambda r: r["name"]):

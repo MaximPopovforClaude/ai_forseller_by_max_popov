@@ -155,37 +155,42 @@ def suggest(c, shop: int, nm: int, scope: str, uid: int) -> dict:
     media = d["changes"].get("media") or b["media"]
     prompt = _context(c, shop, nm, d)
     prompt += f"\n\nЗАДАЧА: улучши {SCOPES[scope]}.\n" + _ask_format(scope, len(media))
-    with _photos(c, shop, media if scope in ("media", "all") else []) as imgs:
-        if imgs:
-            prompt += f"\n\nФОТО КАРТОЧКИ: приложены слайды по порядку (файлы 01..{len(media):02d}, номер = позиция слайда)."
-        out = _parse(_complete(acc["key"], prompt, imgs))
-    done = []
-    for f in ("title", "description", "characteristics", "media"):
-        x = out.get(f)
-        if not isinstance(x, dict) or x.get("value") in (None, "", [], {}):
-            continue
-        v, why = x["value"], (x.get("why") or "")[:1500]
-        try:
-            if f == "title" and len(v) > cards.TITLE_MAX:
-                v = v[:cards.TITLE_MAX].rsplit(" ", 1)[0]
-            if f in ("title", "description"):
-                v = v.replace("—", "-").replace("–", "-")
-            if f == "characteristics":
-                ids = {str(m["charcID"]): m for m in cards.charcs(c, shop, b["subject_id"])}
-                v = {str(k): val for k, val in v.items() if str(k) in ids}
-                v = {**(d["changes"].get("characteristics") or {}), **v}
-                if not v:
-                    continue
-            if f == "media":
-                order = [int(i) - 1 for i in v if str(i).isdigit()]
-                if sorted(order) != list(range(len(media))):
-                    continue                                                              
-                v = [media[i] for i in order]
-            d = cards.draft_set(c, shop, nm, f, v, uid, source="ai", note=why)
-            done.append(f)
-        except (actions.ActionDenied, ValueError, TypeError):
-            continue
-    c.commit()
+    from .platform_agents import for_route
+    with for_route(acc["key"], c, shop, "cards", "cards", actor_id=uid,
+                   target=str(nm), subject={"nm_id": nm, "scope": scope}) as agent:
+        with _photos(c, shop, media if scope in ("media", "all") else []) as imgs:
+            if imgs:
+                prompt += f"\n\nФОТО КАРТОЧКИ: приложены слайды по порядку (файлы 01..{len(media):02d}, номер = позиция слайда)."
+            out = _parse(_complete(acc["key"], prompt, imgs))
+        done = []
+        for f in ("title", "description", "characteristics", "media"):
+            x = out.get(f)
+            if not isinstance(x, dict) or x.get("value") in (None, "", [], {}):
+                continue
+            v, why = x["value"], (x.get("why") or "")[:1500]
+            try:
+                if f == "title" and len(v) > cards.TITLE_MAX:
+                    v = v[:cards.TITLE_MAX].rsplit(" ", 1)[0]
+                if f in ("title", "description"):
+                    v = v.replace("—", "-").replace("–", "-")
+                if f == "characteristics":
+                    ids = {str(m["charcID"]): m for m in cards.charcs(c, shop, b["subject_id"])}
+                    v = {str(k): val for k, val in v.items() if str(k) in ids}
+                    v = {**(d["changes"].get("characteristics") or {}), **v}
+                    if not v:
+                        continue
+                if f == "media":
+                    order = [int(i) - 1 for i in v if str(i).isdigit()]
+                    if sorted(order) != list(range(len(media))):
+                        continue                                                              
+                    v = [media[i] for i in order]
+                d = cards.draft_set(c, shop, nm, f, v, uid, source="ai", note=why)
+                done.append(f)
+            except (actions.ActionDenied, ValueError, TypeError):
+                continue
+        c.commit()
+        if agent:
+            agent.result({"draft_id": d["id"], "fields": done})
     return {"fields": done, "summary": (out.get("summary") or "")[:800]}
 
 

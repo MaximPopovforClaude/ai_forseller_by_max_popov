@@ -115,7 +115,10 @@ def economics(c, shop: int, df=None, dt=None) -> dict:
         or {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0}
     regime, rate, vat_rate, vw = tax["regime"], _f(tax["rate"]), _f(tax["vat_rate"]), _f(tax.get("vat_deduct_wb"))
     k_ad = 1.0
-    if regime == "УСН доходы-расходы":
+    if tax.get("vat_mode"):
+        from .vat import fractions
+        k_ad = (1 - fractions(tax)[2]) * (1 - rate if regime == "УСН доходы-расходы" else 1)
+    elif regime == "УСН доходы-расходы":
         k_ad = 1 - rate
     elif vat_rate >= 0.10 and vw:
         k_ad = 1 - vw / (1 + vw)
@@ -156,6 +159,8 @@ def economics(c, shop: int, df=None, dt=None) -> dict:
             else:
                 r32 = 0.0
             m = (r18 + r32 + r33 + r34) / o
+            if tax.get("vat_mode"):
+                m = rnp.profit(a, b, rnp._rates(tax)) / o
         if nm in unit:
             m = unit[nm][0] * unit[nm][1]
         if m is not None and o >= 1:
@@ -1394,10 +1399,14 @@ def _note(c, shop: int, batch_at):
             "итоги_прошлых_действий_за_90_дней": [
                 {"действие": r["action"], "проверено": r["n"], "стало_лучше": r["wins"], "средний_эффект_руб_в_неделю": r["avg_delta"]}
                 for r in learned(c, shop).values()]}
-    text = aireport.complete(key, NOTE_RULES, json.dumps(data, ensure_ascii=False, default=str), 900)
-    c.execute("INSERT INTO ad_notes(account_id,batch_at,body,model) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-              (shop, batch_at, text, aireport.model_name(key)))
-    c.commit()
+    from .platform_agents import for_route
+    with for_route(key, c, shop, "ads", "ads", reference=f"ad_notes:{batch_at.isoformat()}") as agent:
+        text = aireport.complete(key, NOTE_RULES, json.dumps(data, ensure_ascii=False, default=str), 900)
+        c.execute("INSERT INTO ad_notes(account_id,batch_at,body,model) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                  (shop, batch_at, text, aireport.model_name(key)))
+        c.commit()
+        if agent:
+            agent.result({"batch_at": batch_at.isoformat()})
 
 
                                                   

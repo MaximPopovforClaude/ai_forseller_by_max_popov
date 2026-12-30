@@ -1,3 +1,4 @@
+import { rememberScreenLabels } from "./screenIdentities";
 import { useEffect, useRef, useState } from 'react';
 
 type Kind = 'stock' | 'assets' | 'settlement';
@@ -34,6 +35,7 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const r = await fetch(url, {credentials:'same-origin',...options});
   const body = await r.json().catch(() => null);
   if (!r.ok) throw new Error(typeof body?.detail === 'string' ? body.detail : `Не удалось выполнить запрос (${r.status})`);
+  rememberScreenLabels(body, url);
   return body;
 }
 const post = (body: unknown): RequestInit => ({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

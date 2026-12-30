@@ -12,7 +12,7 @@
 </style></head>
 <body>
   <h1><img src="brand.svg" width="280" alt="AI-100metric by Max Popov" /></h1>
-  <div class="hint">Версия 0.2.12</div>
+  <div class="hint">Версия 0.2.13</div>
   <div id="who" class="hint">Проверяю…</div>
   <section id="login">
     <div class="hint">Сайт плагина: <span id="platform-host">https://platform.example.org</span><br>Код: на этом сайте → «Аккаунт» → «Плагин Chrome» → «Получить код».</div>
@@ -25,7 +25,15 @@
       (вчера и до 30 дней назад, по 7 дней за раз) и загружает в AI-100metric → «Точки входа». Качает из того кабинета, который сейчас выбран в WB.</div>
     <label class="hint"><input type="checkbox" id="auto"> скачивать автоматически</label><br>
     <button id="now" class="pri">Скачать сейчас</button>
-    <div id="nowst" class="hint"></div>
+    <details style="margin-top:8px"><summary>Перезаказать отчёты за выбранные даты</summary>
+      <label>С <input type="date" id="entryFrom"></label>
+      <label>По <input type="date" id="entryTo"></label>
+      <div class="hint">Для одного дня укажите одинаковые даты. WB подготовит отдельный файл за каждый день. После загрузки он заменит прежний отчёт за этот день.</div>
+      <button id="addDates">Добавить период в список</button>
+      <span id="dateList" class="hint"></span><button id="clearDates" hidden>Очистить список</button><br>
+      <button id="reorder">Перезаказать выбранные дни</button>
+    </details>
+    <div id="nowst" class="hint" role="status"></div>
   </section>
   <section>
     <b>Запись запросов кабинета (для настройки)</b>

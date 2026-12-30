@@ -7,9 +7,9 @@ function seller(options = {}) {
   const stored = {token: 'synthetic-plugin', entry_auto: true, entry_map: {'shop-A': 9}, ...options.stored};
   let replyCoverage;
   let listener, auth = options.noAuth ? null : {headers: {AuthorizeV3: 'synthetic-session-old'}, revision: 'old'},
-    supplier = 'shop-A', reportId, rejected = 0, completed = false;
+    supplier = options.supplier || 'shop-A', reportId, reportDay, rejected = 0, completed = false;
   const document = {
-    get cookie() {return `x-supplier-id-external=${supplier}`;},
+    get cookie() {if (supplier === "default") return ""; return `x-supplier-id-external=${supplier}`;},
     getElementById: id => nodes.get(id),
     createElement: () => ({style: {}, remove() {}}),
     body: {append(d) {nodes.set(d.id, d);}}
@@ -23,7 +23,7 @@ function seller(options = {}) {
       if (m.type === 'auth_rejected') {auth = null; rejected++;}
       if (m.type === 'api' && m.path === '/api/plugin/entry_days') {
         if (options.holdCoverage) {replyCoverage = done; return;}
-        result = {ok: true, data: {days: {}, expected_days: ['2026-11-05']}};
+        result = {ok: true, data: {days: options.have || {}, expected_days: options.expected || ['2026-11-05']}};
       }
       if (m.type === 'api' && m.path === '/api/plugin/trace') completed = true;
       if (m.type === 'fetch_bin') {
@@ -38,7 +38,8 @@ function seller(options = {}) {
     }},
     storage: {local: {
       get: async keys => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, structuredClone(stored[k])])),
-      set: async data => Object.assign(stored, structuredClone(data))
+      set: async data => Object.assign(stored, structuredClone(data)),
+      remove: async key => { delete stored[key]; }
     }}
   };
   const context = vm.createContext({chrome, document, Date, URL, AbortSignal, crypto: require('node:crypto').webcrypto, btoa, Uint8Array,
@@ -49,8 +50,8 @@ function seller(options = {}) {
     fetch: async (url, opt) => {
       calls.push({url, opt});
       let stage, data = {};
-      if (url.endsWith('/download')) {stage = 'create'; reportId = JSON.parse(opt.body).id;}
-      else if (url.includes('/downloads?')) {stage = 'poll'; data = {data: [{id: reportId, status: options.timeout ? 'PENDING' : 'SUCCESS', downloadUrl: 'https://evil.test/must-ignore'}]};}
+      if (url.endsWith('/download')) {stage = 'create'; const order = JSON.parse(opt.body); reportId = order.id; reportDay = order.params.startDate;}
+      else if (url.includes('/downloads?')) {stage = 'poll'; data = {data: [{id: reportId, status: options.badDay === reportDay ? 'FAILED' : options.timeout ? 'PENDING' : 'SUCCESS', downloadUrl: 'https://evil.test/must-ignore'}]};}
       else {stage = 'token'; data = {result: {token: 'synthetic-download-token'}};}
       const attempts = calls.filter(x => x.url === url).length;
       const fail = options.failStage === stage && (!options.refresh || attempts === 1);
@@ -61,7 +62,7 @@ function seller(options = {}) {
     }
   });
   vm.runInContext(read('seller.js'), context);
-  function click() {let result; listener({type: 'entry_now'}, {}, r => result = r); return result;}
+  function click(message = {type: 'entry_now'}) {let result; listener(message, {}, r => result = r); return result;}
   async function finish() {
     for (let n = 0; n < 120; n++) {
       await flush();
@@ -82,6 +83,27 @@ function seller(options = {}) {
   const morning = seller({});
   morning.morning(); morning.morning(); await morning.finish();
   assert.equal(morning.messages.filter(m=>m.type==="upload").length,1);
+  const dates = ['2026-11-05', '2026-11-04'];
+  const covered = seller({have: {9: dates}, expected: dates});
+  covered.morning(); await covered.finish();
+  assert.equal(covered.calls.length, 0);
+  const reorder = {type: 'entry_reorder', ranges: [[dates[1], dates[0]], [dates[0], dates[0]]]};
+  assert.equal(covered.click(reorder).running, true);
+  assert.equal(covered.click(reorder).bad, true);
+  await covered.finish();
+  const orders = covered.calls.filter(c => c.url.endsWith('/download')).map(c => JSON.parse(c.opt.body));
+  assert.deepEqual(orders.map(o => [o.params.startDate, o.params.endDate]), [[dates[1], dates[1]], [dates[0], dates[0]]]);
+  assert.equal(new Set(orders.map(o => o.id)).size, 2);
+  assert.ok(covered.messages.filter(m => m.type === 'upload').every(m => m.path.includes('only_missing=false')));
+  assert.equal(covered.click({...reorder, ranges: [['2026-02-31', dates[0]]]}).bad, true);
+  const gap = seller({badDay: dates[0], expected: dates});
+  gap.morning(); await gap.finish();
+  assert.match(gap.text(), /2026-11-05.*WB/);
+  assert.ok(gap.messages.some(m => m.type === 'upload' && m.path.endsWith('expected_day=2026-11-04&only_missing=true')));
+  assert.equal(gap.stored.entry_last, undefined);
+  const unknown = seller({supplier: 'default', expected: dates});
+  unknown.morning(); await unknown.finish();
+  assert.equal(unknown.messages.filter(m => m.type === 'upload').length, 2);
   const off = seller({stored:{entry_auto:false}});
   off.morning(); await off.finish(); assert.equal(off.calls.length,0);
   const disconnected = seller({stored: {token: ''}});
@@ -136,7 +158,9 @@ function seller(options = {}) {
   }
   const timeout = seller({timeout: true}); timeout.click(); await timeout.finish();
   assert.match(timeout.text(), /отведённое время/);
-  assert.equal(timeout.calls.length, 61); // create + 60 polls, no token/download
+  assert.equal(timeout.calls.length, 61);
+  timeout.morning(); await timeout.finish();
+  assert.equal(timeout.calls.filter(c => c.url.endsWith('/download')).length, 1, 'Slow report must resume by ID'); // create + 60 polls, no token/download
   assert.equal(timeout.messages.filter(m => m.type === 'fetch_bin').length, 0);
   for (const extra of [{switchAt: 'create'}, {switchAt: 'poll'}, {switchAfterDownload: true}, {downloadFailure: true}]) {
     const s = seller(extra); s.click(); await s.finish();

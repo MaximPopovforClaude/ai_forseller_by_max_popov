@@ -57,7 +57,7 @@ def get(c, shop: int, nm: int) -> dict:
     return {"items": (r or {}).get("items") or [], "source": (r or {}).get("source"), "updated_at": (r or {}).get("updated_at")}
 
 
-def build(c, shop: int, nm: int, key: str) -> list[dict]:
+def build(c, shop: int, nm: int, key: str, *, actor_id=None) -> list[dict]:
     """Подобрать нейросетью 3–5 товаров к nm (ручные правки — закреплённые и добавленные — сохраняем)."""
     from . import aireport
     me = c.execute("SELECT nm_id, vendor_code, title, subject, brand FROM nomenclature WHERE account_id=%s AND nm_id=%s", (shop, nm)).fetchone()
@@ -79,21 +79,31 @@ def build(c, shop: int, nm: int, key: str) -> list[dict]:
         prompt += ("\n\nПО РЕГЛАМЕНТУ МАГАЗИНА: только kind=pair и только СТРОГО сопутствующие к товару покупателя - аксессуар, расходник, "
                    "комплектующее (бензопила → цепь, шина для бензопилы; обогреватель → крепление, датчик). Запрещено: товар той же категории "
                    "(замена), аналоги, просто похожие или несопутствующие товары. Нет строго сопутствующих - пустой список.")
+    from .platform_agents import AgentAlreadyStarted, current, for_route, specialist
+    context = specialist("cards") if current() else for_route(
+        key, c, shop, "cards", "reco", actor_id=actor_id, target=str(nm), subject={"nm_id": nm}
+    )
     try:
-        txt = aireport.complete(key, SYSTEM, prompt, max_tokens=800)
-        d = json.loads(re.search(r"\{.*\}", txt, re.S).group(0))
-    except Exception:                                                
-        return []
-    ok = {x["nm_id"] for x in cand}
-    ai = [{"nm_id": int(x["nm_id"]), "kind": "alt" if x.get("kind") == "alt" and not heat else "pair", "why": str(x.get("why") or "")[:120]}
-          for x in d.get("items") or [] if str(x.get("nm_id", "")).isdigit() and int(x["nm_id"]) in ok][:5]
-    old = get(c, shop, nm)["items"]
-    manual = [x for x in old if x.get("manual") or x.get("pinned")]
-    removed = {x["nm_id"] for x in old if x.get("removed")}
-    items = manual + [x for x in ai if x["nm_id"] not in {m["nm_id"] for m in manual} | removed] + [x for x in old if x.get("removed")]
-    c.execute("""INSERT INTO reco_map(account_id,nm_id,items,source,updated_at) VALUES (%s,%s,%s,'ai',now())
-                 ON CONFLICT (account_id,nm_id) DO UPDATE SET items=EXCLUDED.items, updated_at=now()""", (shop, nm, json.dumps(items, ensure_ascii=False)))
-    c.commit()
+        with context as agent:
+            try:
+                txt = aireport.complete(key, SYSTEM, prompt, max_tokens=800)
+                d = json.loads(re.search(r"\{.*\}", txt, re.S).group(0))
+            except Exception:                                                
+                return []
+            ok = {x["nm_id"] for x in cand}
+            ai = [{"nm_id": int(x["nm_id"]), "kind": "alt" if x.get("kind") == "alt" and not heat else "pair", "why": str(x.get("why") or "")[:120]}
+                  for x in d.get("items") or [] if str(x.get("nm_id", "")).isdigit() and int(x["nm_id"]) in ok][:5]
+            old = get(c, shop, nm)["items"]
+            manual = [x for x in old if x.get("manual") or x.get("pinned")]
+            removed = {x["nm_id"] for x in old if x.get("removed")}
+            items = manual + [x for x in ai if x["nm_id"] not in {m["nm_id"] for m in manual} | removed] + [x for x in old if x.get("removed")]
+            c.execute("""INSERT INTO reco_map(account_id,nm_id,items,source,updated_at) VALUES (%s,%s,%s,'ai',now())
+                         ON CONFLICT (account_id,nm_id) DO UPDATE SET items=EXCLUDED.items, updated_at=now()""", (shop, nm, json.dumps(items, ensure_ascii=False)))
+            c.commit()
+            if agent:
+                agent.result({"nm_id": nm, "items_saved": len(items)})
+    except AgentAlreadyStarted:
+        return get(c, shop, nm)["items"]
     return items
 
 

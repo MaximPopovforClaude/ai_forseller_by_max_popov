@@ -7,13 +7,15 @@ import time
 from datetime import date
 from pathlib import Path
 from uuid import UUID
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from decimal import Decimal
 
-from . import auth, manager
+from . import auth, detmir_profiles, manager
 from .web import _audit, conn, current_user
 
 router = APIRouter()
@@ -23,6 +25,14 @@ def _role(c, u, shop_id: int, need: str) -> dict:
     if not auth.can(auth.shop_role(c, u, shop_id), need):
         raise HTTPException(403, "Нет доступа к магазину" if need == "viewer" else "Нужна роль «редактор» или выше")
     return c.execute("SELECT id, workspace_id, marketplace FROM accounts WHERE id=%s", (shop_id,)).fetchone()
+
+
+@router.get("/api/shops/{shop_id}/warehouse")
+def warehouse_report(shop_id: int, u=Depends(current_user), c=Depends(conn)):
+    if _role(c, u, shop_id, "viewer")["marketplace"] != "wb":
+        raise HTTPException(404, "Склад доступен для WB")
+    from .warehouse import report
+    return jsonable_encoder(report(c, shop_id))
 
 
 @router.get("/api/shops/{shop_id}/manager/board")
@@ -91,6 +101,233 @@ def jam_query_days(shop_id:int,nm_id:int,query:str,date_from:date,date_to:date,u
     return jsonable_encoder(jam_daily.query_days(c,shop_id,nm_id,None,date_from,date_to,query_text=query.strip()))
 
 
+
+class DetmirItemDate(BaseModel):
+    product_id: int = Field(gt=0)
+    variant: str = Field(max_length=100)
+    day: date
+
+
+class DetmirProfile(DetmirItemDate):
+    path: str = Field(min_length=1,max_length=600)
+    item_group: str = Field(default='',max_length=200)
+    kg: Decimal | None = Field(default=None,gt=0,max_digits=12,decimal_places=4)
+    litres: Decimal | None = Field(default=None,gt=0,max_digits=12,decimal_places=4)
+
+
+class DetmirWarehouse(BaseModel):
+    warehouse: Literal['Бекасово','Урал','Юг']
+    qty: int = Field(ge=0,le=100000000)
+    days_in_stock: int = Field(ge=0,le=100000)
+    turnover: Decimal = Field(ge=0,max_digits=12,decimal_places=3)
+
+
+class DetmirDaily(DetmirItemDate):
+    returns: int = Field(ge=0,le=100000000)
+    return_reversal: Decimal = Field(max_digits=16,decimal_places=2)
+    tax: Decimal = Field(max_digits=16,decimal_places=2)
+    other: Decimal = Field(max_digits=16,decimal_places=2)
+    warehouses: list[DetmirWarehouse] = Field(max_length=3)
+
+
+def _dm_item(c,u,shop,item,role):
+    acc=_role(c,u,shop,role)
+    if acc['marketplace']!='detmir' or not c.execute("""SELECT 1 FROM dm_products WHERE account_id=%s
+           AND product_id=%s AND variant=%s LIMIT 1""",(shop,item.product_id,item.variant)).fetchone():
+        raise HTTPException(404,'Товар или размер не найден в этом магазине')
+    return acc
+
+
+@router.get('/api/shops/{shop_id}/detmir/tariffs')
+def detmir_tariffs(shop_id:int,day:date,u=Depends(current_user),c=Depends(conn),include_parents:bool=False):
+    if _role(c,u,shop_id,'viewer')['marketplace']!='detmir':
+        raise HTTPException(404,'Магазин Детского мира не найден')
+    rows=c.execute("""SELECT path FROM dm_tariffs JOIN dm_tariff_for(%s,%s) USING(scope_id,version)""",(shop_id,day)).fetchall()
+    if include_parents:
+        return sorted({prefix for row in rows for prefix in detmir_profiles.parents(row['path'])})
+    return sorted(row['path'] for row in rows)
+
+
+@router.get('/api/shops/{shop_id}/detmir/profile-template')
+def detmir_profile_template(shop_id:int,u=Depends(current_user),c=Depends(conn)):
+    from openpyxl import Workbook
+    from .tabs.detmir_tables import prices
+    from .config import today_msk
+    if _role(c,u,shop_id,'editor')['marketplace']!='detmir':
+        raise HTTPException(404,'Магазин Детского мира не найден')
+    day=today_msk()
+    rows=prices(c,shop_id,{'date_from':day,'date_to':day})['rows']
+    book=Workbook()
+    sheet=book.active
+    sheet.title='Параметры товаров'
+    sheet.append(['ID ДМ','SKU','Товар','Тарифная категория','Вес, кг','Объём, л'])
+    for idx,row in enumerate(rows,2):
+                                                                        
+        sheet.append([row['product_id'],row['sku'],row['title'],row['path'],
+                      None if row.get('wb_weight_day') else row['kg'],
+                      None if row.get('wb_size_day') else row['litres']])
+                                                                                         
+        for col in (2,3,4):
+            cell=sheet.cell(idx,col)
+            if isinstance(cell.value,str):
+                cell.data_type='s'
+    sheet.freeze_panes='C2'
+    for col,w in [('A',15),('B',18),('C',55),('D',75),('E',14),('F',14)]:
+        sheet.column_dimensions[col].width=w
+    out=io.BytesIO()
+    book.save(out)
+    return Response(out.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition':'attachment; filename="detmir-products.xlsx"','Cache-Control':'private, no-store'})
+
+
+@router.put('/api/shops/{shop_id}/detmir/profile')
+def detmir_profile(shop_id:int,body:DetmirProfile,u=Depends(current_user),c=Depends(conn)):
+    acc=_dm_item(c,u,shop_id,body,'editor')
+    if not c.execute("""SELECT 1 FROM dm_tariffs JOIN dm_tariff_for(%s,%s) USING(scope_id,version) WHERE path=%s OR starts_with(path,%s || ' / ') LIMIT 1""",(shop_id,body.day,body.path,body.path)).fetchone():
+        raise HTTPException(422,'Выберите категорию из тарифа на указанную дату')
+    c.execute("""INSERT INTO dm_product_tariffs VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+          ON CONFLICT(account_id,product_id,variant,valid_from) DO UPDATE SET path=excluded.path,
+          item_group=excluded.item_group,weight_kg=excluded.weight_kg,litres=excluded.litres""",
+          (shop_id,body.product_id,body.variant,body.day,body.path,body.item_group.strip() or None,body.kg,body.litres))
+    _audit(c,u,acc['workspace_id'],'detmir/profile',{'shop':shop_id,'product':body.product_id,'day':str(body.day)})
+    c.commit()
+    return {'ok':True}
+
+
+@router.get('/api/shops/{shop_id}/detmir/charges')
+def detmir_charges(shop_id:int,product_id:int,variant:str,day:date,u=Depends(current_user),c=Depends(conn)):
+    _dm_item(c,u,shop_id,DetmirItemDate(product_id=product_id,variant=variant,day=day),'viewer')
+    return c.execute("""SELECT returns,return_reversal,tax,other,warehouses FROM dm_daily_charges
+           WHERE account_id=%s AND product_id=%s AND variant=%s AND day=%s""",(shop_id,product_id,variant,day)).fetchone()
+
+
+@router.put('/api/shops/{shop_id}/detmir/charges')
+def detmir_save_charges(shop_id:int,body:DetmirDaily,u=Depends(current_user),c=Depends(conn)):
+    from psycopg.types.json import Jsonb
+    acc=_dm_item(c,u,shop_id,body,'editor')
+    if len(set(w.warehouse for w in body.warehouses))!=len(body.warehouses):
+        raise HTTPException(422,'РЦ указан дважды')
+    if body.returns==0 and body.return_reversal!=0:
+        raise HTTPException(422,'Для суммы по возвратам укажите количество')
+    c.execute("""INSERT INTO dm_daily_charges VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+          ON CONFLICT(account_id,product_id,variant,day) DO UPDATE SET returns=excluded.returns,
+          return_reversal=excluded.return_reversal,tax=excluded.tax,other=excluded.other,warehouses=excluded.warehouses""",
+          (shop_id,body.product_id,body.variant,body.day,body.returns,body.return_reversal,body.tax,body.other,
+           Jsonb([w.model_dump(mode='json') for w in body.warehouses])))
+    _audit(c,u,acc['workspace_id'],'detmir/charges',{'shop':shop_id,'product':body.product_id,'day':str(body.day)})
+    c.commit()
+    return {'ok':True}
+
+
+@router.post('/api/shops/{shop_id}/detmir/stock/opening')
+async def detmir_opening_stock(shop_id:int, request:Request, u=Depends(current_user), c=Depends(conn)):
+    from . import detmir_opening
+    from .cost_import import CostImportError
+    acc = _role(c,u,shop_id,'editor')
+    if acc['marketplace'] != 'detmir':
+        raise HTTPException(404,'Магазин Детского мира не найден')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 5_000_000:
+            raise HTTPException(413,'Файл больше 5 МБ')
+        raw.extend(chunk)
+    try:
+        day, lines = detmir_opening.parse(raw)
+        result = detmir_opening.apply(c,shop_id,day,lines)
+    except CostImportError as exc:
+        raise HTTPException(422,str(exc)) from None
+    _audit(c,u,acc['workspace_id'],'detmir/stock/opening',{'shop':shop_id,**result})
+    c.commit()
+    return result
+
+
+@router.post('/api/shops/{shop_id}/detmir/files/{operation}')
+async def detmir_file(shop_id:int,operation:Literal['preview','apply'],request:Request,name:str,
+                      valid_from:date|None=None,u=Depends(current_user),c=Depends(conn)):
+    from . import detmir_files
+    from .cost_import import CostImportError
+    acc = _role(c,u,shop_id,'editor')
+    if acc['marketplace'] != 'detmir':
+        raise HTTPException(404,'Магазин Детского мира не найден')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw)+len(chunk)>detmir_files.MAX_BYTES:
+            raise HTTPException(413,'Файл больше 8 МБ')
+        raw.extend(chunk)
+    try:
+        result = detmir_files.process(c,shop_id,name,bytes(raw),valid_from,apply=operation=='apply')
+    except CostImportError as exc:
+        raise HTTPException(422,str(exc)) from None
+    if result['applied']:
+        _audit(c,u,acc['workspace_id'],'detmir/files/import',
+               {'shop':shop_id,'kind':result['kind'],'day':result['day'],'positions':result['positions']})
+        c.commit()
+    return result
+
+
+@router.post('/api/shops/{shop_id}/detmir/prices/import')
+async def detmir_import_prices(shop_id:int,request:Request,valid_from:date,name:str='',u=Depends(current_user),c=Depends(conn)):
+    from . import cost_import,detmir_import
+    acc=_role(c,u,shop_id,'editor')
+    if acc['marketplace']!='detmir':
+        raise HTTPException(404,'Магазин Детского мира не найден')
+    raw=await request.body()
+    if len(raw)>30_000_000:
+        raise HTTPException(400,'Файл больше 30 МБ')
+    try:
+        result=detmir_import.apply(c,shop_id,'price',valid_from,detmir_import.parse(raw,name,'price',details=True))
+    except cost_import.CostImportError as exc:
+        raise HTTPException(422,str(exc)) from None
+    _audit(c,u,acc['workspace_id'],'detmir/prices/import',
+           {'shop':shop_id,'day':str(valid_from),'updated':result['updated'],
+            'same':result['same'],'unknown':result['unknown']})
+    c.commit()
+    return result
+
+
+class DetmirCost(BaseModel):
+    product_id: int = Field(gt=0)
+    variant: str = Field(max_length=100)
+    valid_from: date
+    cost: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    expenses: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+
+
+@router.get("/api/shops/{shop_id}/detmir/items")
+def detmir_items(shop_id:int, day:date, u=Depends(current_user), c=Depends(conn)):
+    if _role(c,u,shop_id,"viewer")["marketplace"] != "detmir":
+        raise HTTPException(404,"Магазин Детского мира не найден")
+    return c.execute("""WITH items AS (
+        SELECT DISTINCT ON(product_id,variant) product_id,variant,title,product_code,sku
+        FROM dm_products WHERE account_id=%s ORDER BY product_id,variant,day DESC)
+        SELECT p.*,v.cost,v.expenses FROM items p LEFT JOIN LATERAL
+        (SELECT cost,expenses FROM dm_fbo_costs WHERE account_id=%s AND product_id=p.product_id
+        AND variant=p.variant AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1) v ON true
+        ORDER BY p.title,p.product_id,p.variant""",(shop_id,shop_id,day)).fetchall()
+
+
+@router.put("/api/shops/{shop_id}/detmir/cost")
+def detmir_cost(shop_id:int,body:DetmirCost,u=Depends(current_user),c=Depends(conn)):
+    acc=_role(c,u,shop_id,"editor")
+    if acc['marketplace']!='detmir' or not c.execute("""SELECT 1 FROM dm_products
+        WHERE account_id=%s AND product_id=%s AND variant=%s LIMIT 1""",(shop_id,body.product_id,body.variant)).fetchone():
+        raise HTTPException(404,"Товар или размер не найден в этом магазине")
+    if 'expenses' in body.model_fields_set:
+        expenses=body.expenses
+    else:
+        previous=c.execute("""SELECT expenses FROM dm_fbo_costs WHERE account_id=%s AND product_id=%s
+            AND variant=%s AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1""",
+            (shop_id,body.product_id,body.variant,body.valid_from)).fetchone()
+        expenses=previous['expenses'] if previous else None
+    c.execute("""INSERT INTO dm_fbo_costs(account_id,product_id,variant,valid_from,cost,expenses)
+        VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id,product_id,variant,valid_from)
+        DO UPDATE SET cost=excluded.cost,expenses=CASE WHEN %s THEN excluded.expenses ELSE dm_fbo_costs.expenses END""",
+        (shop_id,body.product_id,body.variant,body.valid_from,body.cost,expenses,'expenses' in body.model_fields_set))
+    _audit(c,u,acc['workspace_id'],'detmir/cost',{'shop':shop_id,**body.model_dump()})
+    c.commit()
+    return {'ok':True}
+
+
 class ActionItem(BaseModel):
     kind: str
     value: str | None = None
@@ -109,9 +346,13 @@ def add_actions(shop_id: int, body: ActionsIn, u=Depends(current_user), c=Depend
     acc = _role(c, u, shop_id, "editor")
     if not body.nm_ids or not body.items or len(body.nm_ids) > 1000 or len(body.items) > 20:
         raise HTTPException(400, "Выберите артикулы и хотя бы одно действие")
-    own = {r["nm_id"] for r in c.execute("""SELECT nm_id FROM nomenclature WHERE account_id=%(a)s AND nm_id = ANY(%(n)s)
-                                           UNION SELECT sku FROM oz_products WHERE account_id=%(a)s AND sku = ANY(%(n)s)""",
-                                        {"a": shop_id, "n": body.nm_ids})}
+    if acc["marketplace"] == "detmir":
+        own={r["product_id"] for r in c.execute("""SELECT DISTINCT product_id FROM dm_products
+            WHERE account_id=%s AND product_id=ANY(%s)""",(shop_id,body.nm_ids))}
+    else:
+        own = {r["nm_id"] for r in c.execute("""SELECT nm_id FROM nomenclature WHERE account_id=%(a)s AND nm_id = ANY(%(n)s)
+                                               UNION SELECT sku FROM oz_products WHERE account_id=%(a)s AND sku = ANY(%(n)s)""",
+                                            {"a": shop_id, "n": body.nm_ids})}
     if own != set(body.nm_ids):
         raise HTTPException(400, "Артикул не из этого магазина")
     n = 0
@@ -171,6 +412,22 @@ def prices(shop_id: int, u=Depends(current_user), c=Depends(conn)):
     return jsonable_encoder({**manager.price_lab(c, shop_id), "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
 
 
+@router.get("/api/shops/{shop_id}/manager/prices/manual")
+def manual_prices(shop_id: int, u=Depends(current_user), c=Depends(conn)):
+    """Доступность отправки и незавершённые заявки рабочего магазина WB."""
+    acc = _role(c, u, shop_id, "viewer")
+    if acc["marketplace"] != "wb":
+        raise HTTPException(404, "Отправка доступна только для WB")
+    data = manager.price_lab(c, shop_id)
+    data["can_edit"] = auth.can(auth.shop_role(c, u, shop_id), "editor") and not u.get("_mcp")
+    if data["can_edit"]:
+        from . import actions
+        data["write_reason"] = actions.can_write(c, shop_id, "prices")
+        data["pending"] = {r["nm_id"]: r for r in c.execute("""SELECT nm_id,quote_id,status
+            FROM repricer_submissions WHERE account_id=%s AND status IN ('dispatching','sent','uncertain')""", (shop_id,))}
+    return jsonable_encoder(data)
+
+
 class DraftIn(BaseModel):
     price: float | None
 
@@ -219,7 +476,18 @@ def set_other(shop_id: int, body: PctIn, u=Depends(current_user), c=Depends(conn
 def drafts_csv(shop_id: int, u=Depends(current_user), c=Depends(conn)):
     """Список новых цен для загрузки в ЛК WB вручную: артикул, новая цена до скидки, скидка, цена со скидкой."""
     _role(c, u, shop_id, "viewer")
-    rows = [r for r in manager.price_lab(c, shop_id)["rows"] if r["draft"] is not None]
+    return _drafts_csv(c, shop_id)
+
+
+@router.post("/api/shops/{shop_id}/manager/prices.csv")
+def selected_drafts_csv(shop_id: int, nm_ids: list[int], u=Depends(current_user), c=Depends(conn)):
+    _role(c, u, shop_id, "viewer")
+    return _drafts_csv(c, shop_id, set(nm_ids))
+
+
+def _drafts_csv(c, shop_id, selected=None):
+    rows = [r for r in manager.price_lab(c, shop_id)["rows"] if r["draft"] is not None
+            and (selected is None or r["nm_id"] in selected)]
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
     oz = c.execute("SELECT marketplace FROM accounts WHERE id=%s", (shop_id,)).fetchone()["marketplace"] == "ozon"
@@ -240,14 +508,60 @@ def comp_compare(shop_id: int, nm_id: int, period: int = 30, date_from: date | N
         raise HTTPException(404, "Нет такого артикула в магазине")
     if (date_from is None)!=(date_to is None) or (date_from and not 0 <= (date_to-date_from).days < 366):
         raise HTTPException(400,"Выберите период от 1 до 366 дней")
-    return jsonable_encoder({**market.compare(c, shop_id, nm_id, period if period in (7, 14, 30, 60, 90) else 30,date_from,date_to),
-                             "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
+    result = market.compare(c, shop_id, nm_id, period if period in (7, 14, 30, 60, 90) else 30, date_from, date_to)
+    market.fill_comparison(c, shop_id, result)
+    return jsonable_encoder({**result, "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
+
+
+class WildboxValue(BaseModel):
+    nm_id: int = Field(strict=True, gt=0, lt=10**12)
+    vno: Decimal | None = Field(default=None, ge=0, max_digits=16, decimal_places=2)
+    cerebro_proceeds: Decimal | None = Field(default=None, ge=0, max_digits=16, decimal_places=2)
+
+
+class WildboxValues(BaseModel):
+    date_from: date
+    date_to: date
+    confirmed: bool = Field(strict=True)
+    rows: list[WildboxValue] = Field(min_length=1, max_length=3001)
+
+
+@router.post("/api/shops/{shop_id}/competitors/{nm_id}/wildbox")
+def comp_wildbox(shop_id: int, nm_id: int, body: WildboxValues, u=Depends(current_user), c=Depends(conn)):
+    from .config import today_msk
+    acc = _role(c, u, shop_id, "editor")
+    if acc["marketplace"] != "wb" or not c.execute(
+        "SELECT 1 FROM nomenclature WHERE account_id=%s AND nm_id=%s", (shop_id, nm_id)
+    ).fetchone():
+        raise HTTPException(404, "Нет такого артикула WB в магазине")
+    if not body.confirmed or not 0 <= (body.date_to-body.date_from).days < 366 or body.date_to >= today_msk():
+        raise HTTPException(400, "Подтверди режим отчёта и период от 1 до 366 завершённых дней")
+    allowed = {nm_id} | {r["comp_nm_id"] for r in c.execute(
+        "SELECT comp_nm_id FROM competitors WHERE account_id=%s AND nm_id=%s", (shop_id, nm_id))}
+    ids = {row.nm_id for row in body.rows}
+    if (len(ids) != len(body.rows) or not ids <= allowed
+            or any(row.vno is None and row.cerebro_proceeds is None for row in body.rows)):
+        raise HTTPException(400, "Нужны строки сравнения без повторов и хотя бы одна сумма в каждой строке")
+    values = json.dumps([row.model_dump(mode="json") for row in body.rows])
+    c.execute("""INSERT INTO competitor_wildbox_values AS prev (account_id,nm_id,date_from,date_to,vno,cerebro_proceeds)
+                 SELECT %s,nm_id,%s,%s,vno,cerebro_proceeds FROM jsonb_to_recordset(%s::jsonb)
+                     AS t(nm_id bigint,vno numeric,cerebro_proceeds numeric) ORDER BY nm_id
+                 ON CONFLICT (account_id,date_from,date_to,nm_id) DO UPDATE SET
+                     vno=coalesce(excluded.vno,prev.vno),
+                     cerebro_proceeds=coalesce(excluded.cerebro_proceeds,prev.cerebro_proceeds),updated_at=now()""",
+              (shop_id, body.date_from, body.date_to, values))
+    _audit(c, u, acc["workspace_id"], "competitors/wildbox", {"shop":shop_id, "nm_id":nm_id,
+           "date_from":str(body.date_from), "date_to":str(body.date_to), "count":len(ids)})
+    c.commit()
+    return {"count":len(ids)}
 
 
 @router.get("/api/shops/{shop_id}/competitors/{nm_id}/suggest")
 def comp_suggest(shop_id: int, nm_id: int, u=Depends(current_user), c=Depends(conn)):
     from . import market
     _role(c, u, shop_id, "viewer")
+    if not c.execute("SELECT 1 FROM nomenclature WHERE account_id=%s AND nm_id=%s",(shop_id,nm_id)).fetchone():
+        raise HTTPException(404,"Нет такого артикула в магазине")
     return jsonable_encoder(market.suggest(c, shop_id, nm_id))
 
 
@@ -262,9 +576,13 @@ def comp_add(shop_id: int, nm_id: int, body: CompIn, u=Depends(current_user), c=
     ids = [i for i in dict.fromkeys(body.comp_nm_ids) if 0 < i < 10 ** 12 and i != nm_id]
     if not ids or len(ids) > 30:
         raise HTTPException(400, "Артикулы конкурентов — числа, до 30 за раз")
-    have = c.execute("SELECT count(*) n FROM competitors WHERE account_id=%s", (shop_id,)).fetchone()["n"]
-    if have + len(ids) > 500:
-        raise HTTPException(400, "Не больше 500 конкурентов на магазин")
+                                                                    
+    c.execute("SELECT id FROM accounts WHERE id=%s FOR UPDATE", (shop_id,))
+    counts = c.execute("""SELECT count(*) AS total,
+        count(*) FILTER (WHERE nm_id=%s AND comp_nm_id=ANY(%s)) AS existing
+        FROM competitors WHERE account_id=%s""", (nm_id, ids, shop_id)).fetchone()
+    if counts["total"] + len(ids) - counts["existing"] > 3000:
+        raise HTTPException(400, "Не больше 3 000 конкурентов на магазин")
     for i in ids:
         c.execute("""INSERT INTO competitors(account_id,nm_id,comp_nm_id,note,added_by) VALUES (%s,%s,%s,%s,%s)
                      ON CONFLICT DO NOTHING""", (shop_id, nm_id, i, (body.note or "").strip()[:200] or None, u["id"]))
@@ -599,7 +917,7 @@ def plan_get(shop_id: int, plan_id: int | None = None, u=Depends(current_user), 
     planning.plan_base(c, shop_id, plan_id)
     return jsonable_encoder({**planning.table(c, shop_id, plan_id), "versions": planning.versions(c, shop_id),
                              "active_id": planning.active_id(c, shop_id), "selected_id": plan_id, "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor"),
-                             "wildbox": bool(market.shop_token(c, shop_id))})
+                             "wildbox": bool(market.report_token(c, shop_id))})
 
 
 class PlanDraftIn(BaseModel):
@@ -1027,12 +1345,12 @@ def pf_snap(shop_id: int, nm: int, u=Depends(current_user), c=Depends(conn)):
 
                                               
 @router.post("/api/shops/{shop_id}/entry_points")
-async def entry_upload(shop_id: int, request: Request, name: str = "", u=Depends(current_user), c=Depends(conn)):
+async def entry_upload(shop_id: int, request: Request, name: str = "", expected_day: date | None = None, u=Depends(current_user), c=Depends(conn)):
     """Тело запроса — сам файл (xlsx или zip с xlsx), как скачан из ЛК WB «Портрет покупателя — Точки входа»."""
     from . import entry
     acc = _role(c, u, shop_id, "editor")
     try:
-        r = entry.save(c, shop_id, u["id"], await request.body(), name)
+        r = entry.save(c, shop_id, u["id"], await request.body(), name, expected_day=expected_day)
     except entry.EntryError as e:
         c.rollback()
         raise HTTPException(400, str(e)) from None
@@ -1052,6 +1370,25 @@ def entry_get(shop_id: int, nm_ids: str = "", reports: str = "", mode: str = "re
         nms = narrow(c, shop_id, staff, nms)                                                 
     mode = mode if mode in ("reports", "days", "weeks") else "reports"                                               
     return jsonable_encoder({**entry.view(c, shop_id, nms, ids, mode), "can_edit": auth.can(auth.shop_role(c, u, shop_id), "editor")})
+
+
+@router.get("/api/shops/{shop_id}/entry_points/dashboard_charts")
+def entry_dashboard_charts(shop_id: int, date_to: date | None = None, nm_ids: str = "", staff: str = "",
+                           u=Depends(current_user), c=Depends(conn)):
+    from .action_charts import entry_dashboard
+    from .staff import narrow
+    if _role(c, u, shop_id, "viewer")["marketplace"] != "wb":
+        raise HTTPException(404, "Точки входа доступны для WB")
+    nms = [int(x) for x in nm_ids.split(",") if x.strip().isdigit()] or None
+    if staff:
+        nms = narrow(c, shop_id, staff, nms)
+    from .materialize import NotReady
+    import psycopg
+    try:
+        return jsonable_encoder(entry_dashboard(c, shop_id, date_to, nms))
+    except (NotReady, psycopg.errors.QueryCanceled) as exc:
+        c.rollback()
+        raise HTTPException(503, str(exc) if isinstance(exc, NotReady) else "Расчёт графиков занял слишком много времени.") from exc
 
 
 @router.get("/api/shops/{shop_id}/entry_views")
@@ -1325,6 +1662,16 @@ def _cost_import(c, u, shop_id: int, raw: bytes, name: str, valid_from: date | N
     from . import cost_import
     from .config import today_msk
     acc = _role(c, u, shop_id, "editor")
+    if acc['marketplace']=='detmir':
+        from . import detmir_import
+        day=valid_from or today_msk()
+        try:
+            result=detmir_import.apply(c,shop_id,'cost',day,detmir_import.parse(raw,name,'cost'))
+        except cost_import.CostImportError as exc:
+            raise HTTPException(422,str(exc)) from None
+        _audit(c,u,acc['workspace_id'],'detmir/cost/import',{'shop':shop_id,'day':str(day),'updated':result['updated']})
+        c.commit()
+        return result
     try:
         kind, items = cost_import.parse(raw, name)
     except cost_import.CostImportError as e:

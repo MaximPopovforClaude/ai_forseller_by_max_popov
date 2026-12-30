@@ -6,6 +6,25 @@ columns: [{"field","title","type": "text|int|money|pct|date"}]. Цифры сч�
 
 from . import basic, jam, manage, ozads, ozon, wbads, ym
 
+from . import detmir, detmir_fbo as fbo, detmir_tables as dm
+
+DM_TABS = [("dm_products","Товары и цены","Детский мир",detmir.products),
+           ("dm_files","Загрузка файлов","Детский мир",detmir.files),
+           ("dm_stock","Остатки по дням FBO","Детский мир",dm.stock_fbo),
+           ("dm_stock_fbs","Остатки по дням FBS","Детский мир",dm.stock_fbs),
+           ("dm_order_days","Заказы по дням","Оценка FBO",dm.orders),
+           ("dm_cost","Себестоимость","Настройки",dm.costs),
+           ("dm_online_price","Онлайн цена","Детский мир",dm.prices),
+           ("dm_shipments","Поставки · FBO","Детский мир",detmir.shipments),
+           ("dm_orders","Заказы по артикулам · FBS","Детский мир",detmir.orders),
+           ("dm_fbo_units","Заказы по товарам, шт.","Оценка FBO",fbo.units),
+           ("dm_fbo_amount","Заказы по товарам, ₽","Оценка FBO",fbo.rubles),
+           ("dm_fbo_profit","Оперативная прибыль","Оценка FBO",fbo.profit),
+           ("dm_fbo_days","Дашборд по дням","Оценка FBO",fbo.dashboard),
+           ("dm_fbo_sku_days","Дашборд по дням по артикулу","Оценка FBO",fbo.sku_dashboard),
+           ("dm_actions","Действия по артикулам","Оценка FBO",fbo.actions)]
+
+
 TABS = [
                                                      
     ("home", "Главная", "Магазин", basic.home),
@@ -13,13 +32,16 @@ TABS = [
     ("dash5", "5#Дашборд", "Дашборды", basic.dash5),
     ("dash_nm", "6#ДашбордПоАртикулу", "Дашборды", basic.dash_nm),
     ("dash_nm_days", "6#ДашбордПоАртикулуДни", "Дашборды", basic.dash_nm_days),
+    ("dash_nm_months", "ДашбордПоАртикулу Месяцы", "Дашборды", basic.dash_nm_months),
     ("dash_group", "2#ДашбордПоГруппеАртикулов", "Дашборды", basic.dash_group),
     ("by_days", "4#ДашбордПоДням", "Дашборды", basic.by_days),
+    ("by_months", "Дашборд по месяцам", "Дашборды", basic.by_months),
     ("svodwb", "2#СводнаяПоАртикуламWB", "Сводные", basic.svodwb),
     ("svod", "СводнаяПоАртикулам", "Сводные", basic.svod),
     ("abc", "Сводная#ABC#ОперативныеДанные", "Сводные", basic.abc),
     ("pnl_real_w", "5#PnL#РеализацияПонедельно", "PnL", basic.pnl_real_week),
     ("pnl_real_m", "5#PnL#РеализацияПомесячно", "PnL", basic.pnl_real_month),
+    ("pnl_tax_compare", "Сравнение СНО", "PnL", basic.pnl_tax_compare),
     ("pnl_month", "PnL#РасчетОперативноПомесячно", "PnL", basic.pnl_month),
     ("no_cost", "PnL#ТоварыБезСебестоимости", "PnL", basic.no_cost),
     ("pnl_week", "PnL#РасчетОперативноПонедельно", "PnL", basic.pnl_week),
@@ -129,8 +151,10 @@ YM_TABS = [
     ("ym_products", "БД#Номенклатура", "Данные", ym.products),
     ("ym_orders", "БД#Заказы", "Данные", ym.orders),
 ]
-BY_KEY = {t[0]: t for t in TABS + OZ_TABS + YM_TABS}
+BY_KEY = {t[0]: t for t in TABS + OZ_TABS + YM_TABS + DM_TABS}
 
 
 def tabs_for(mp: str) -> list:
+    if mp == "detmir":
+        return DM_TABS
     return OZ_TABS if mp == "ozon" else YM_TABS if mp == "ym" else TABS

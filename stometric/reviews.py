@@ -181,18 +181,23 @@ def ai_draft(c, shop: int, fid: str, uid: int | None) -> dict:
     st = actions.block(c, shop, "reviews")["settings"]
     name = _buyer_name(c, shop, fid) if st.get("use_name") and "name" in rules(c, shop, 0)["tones"] + rules(c, shop, f["nm_id"])["tones"] else None
     prompt = context(c, shop, f) + "\n\n" + _fb_text(f, name)
-    rec = _reco(c, shop, f, st, acc["key"])
-    if rec:
-        prompt += reco.prompt_block(rec, is_neg(f["valuation"]))
-    prompt += "\n\nНапиши ответ магазина на этот отзыв."
-    text = aireport.complete(acc["key"], SYSTEM, prompt, max_tokens=700).strip().strip("«»\"")
-    if len(text) < 2:
-        raise actions.ActionDenied("Нейросеть вернула пустой ответ — попробуйте ещё раз")
-    c.execute("UPDATE review_answers SET status='discarded' WHERE account_id=%s AND feedback_id=%s AND status='draft'", (shop, fid))
-    r = c.execute("""INSERT INTO review_answers(account_id,feedback_id,nm_id,text,source,status,created_by,reco_nm)
-                     VALUES (%s,%s,%s,%s,'ai','draft',%s,%s) RETURNING id""",
-                  (shop, fid, f["nm_id"], text[:5000], uid, reco.used(text, rec) if rec else None)).fetchone()
-    c.commit()
+    from .platform_agents import for_route
+    with for_route(acc["key"], c, shop, "reviews", "reviews", actor_id=uid,
+                   target=fid, specialist_roles=("cards",)) as agent:
+        rec = _reco(c, shop, f, st, acc["key"])
+        if rec:
+            prompt += reco.prompt_block(rec, is_neg(f["valuation"]))
+        prompt += "\n\nНапиши ответ магазина на этот отзыв."
+        text = aireport.complete(acc["key"], SYSTEM, prompt, max_tokens=700).strip().strip("«»\"")
+        if len(text) < 2:
+            raise actions.ActionDenied("Нейросеть вернула пустой ответ — попробуйте ещё раз")
+        c.execute("UPDATE review_answers SET status='discarded' WHERE account_id=%s AND feedback_id=%s AND status='draft'", (shop, fid))
+        r = c.execute("""INSERT INTO review_answers(account_id,feedback_id,nm_id,text,source,status,created_by,reco_nm)
+                         VALUES (%s,%s,%s,%s,'ai','draft',%s,%s) RETURNING id""",
+                      (shop, fid, f["nm_id"], text[:5000], uid, reco.used(text, rec) if rec else None)).fetchone()
+        c.commit()
+        if agent:
+            agent.result({"draft_id": r["id"]})
     return {"id": r["id"], "text": text}
 
 

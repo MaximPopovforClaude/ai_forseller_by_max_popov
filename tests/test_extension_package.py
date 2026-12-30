@@ -26,7 +26,13 @@ class PackageTests(unittest.TestCase):
         before={name:(ROOT/'extension'/name).read_bytes() for name in package.FILES}
         for site in ('https://shop.test','https://other.test:8443'):
             files=self.unpack(site);manifest=json.loads(files['manifest.json'])
-            self.assertEqual(manifest['version'],'0.2.12')
+            self.assertEqual(manifest['version'],'0.2.13')
+            self.assertEqual(manifest['version'],json.loads(before['manifest.json'])['version'])
+            self.assertIn('Версия '+manifest['version'],files['popup.html'])
+            for control in ('entryFrom','entryTo','addDates','reorder','clearDates','dateList'):
+                self.assertIn('id="'+control+'"',files['popup.html'])
+            for script in ('popup.js','seller.js'):
+                self.assertIn('entry_reorder',files[script])
             self.assertEqual(manifest['host_permissions'],[site+'/*','https://*.wildberries.ru/*'])
             self.assertIn('const API = '+json.dumps(site)+';',files['bg.js'])
             self.assertIn('<span id="platform-host">'+site+'</span>',files['popup.html'])

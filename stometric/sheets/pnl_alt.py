@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date
 
 from . import pnl_real
+from .. import vat as wb_vat
 
 COLS = [("orders_sum", "Заказали, ₽", "money"), ("orders", "Заказали, шт.", "int"), ("qty", "Продали нетто, шт.", "int"),
         ("rev", "Выручка (цена продавца до СПП), ₽", "money"), ("commission", "Комиссия WB (со скидкой СПП), ₽", "money"),
@@ -68,7 +69,6 @@ def raw(c, shop: int, d_from: date, d_to: date) -> tuple[dict, dict]:
                 cu = cs
         return cu if cu is not None else (costs[nm][0][1] if costs.get(nm) else None)
 
-    tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s ORDER BY valid_from", (shop,)).fetchall()
                                                                                                     
     A = defaultdict(lambda: defaultdict(float))
     nocost = defaultdict(float)
@@ -162,6 +162,12 @@ def finalize(c, shop: int, cells: dict, nocost: dict, d_to: date, prior_cells: d
     """Итоги, налоги и доли из клеток (артикул, месяц)."""
     dt = d_to.isoformat()
     tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s ORDER BY valid_from", (shop,)).fetchall()
+    dated = any(t.get("vat_mode") for t in tax)
+
+    def month_tax(m):
+        end = min(dt, _month_end(date.fromisoformat(m + "-01")).isoformat()) if dated else f"{m}-28"
+        return _tax_at(tax, end)
+
     A = {k: defaultdict(float, v) for k, v in cells.items()}
     nm_rows, mon = defaultdict(lambda: defaultdict(float)), defaultdict(lambda: defaultdict(float))
     for (nm, m), a in A.items():
@@ -173,19 +179,19 @@ def finalize(c, shop: int, cells: dict, nocost: dict, d_to: date, prior_cells: d
         for k, x in a.items():
             tot[k] += x
     for m, a in mon.items():
-        _finish(a, _tax_at(tax, f"{m}-28"))
+        _finish(a, month_tax(m))
     cum = defaultdict(float)                                                                            
     prior_months = defaultdict(lambda: defaultdict(float))
     for (_, m), cell in (prior_cells or {}).items():
         for k, x in cell.items():
             prior_months[m][k] += x
     for m, a in prior_months.items():
-        t = _tax_at(tax, f"{m}-28")
+        t = month_tax(m)
         if t.get("regime") == pnl_real.IP:
             _finish(a, t, income=False)
             cum[m[:4]] += a["profit"] + a["vat"]
     for m in sorted(mon):
-        if _tax_at(tax, f"{m}-28").get("regime") == pnl_real.IP:
+        if month_tax(m).get("regime") == pnl_real.IP:
             a, prev = mon[m], cum[m[:4]]
             cum[m[:4]] += a["profit"] + a["vat"]
             a["income_tax"] = -(pnl_real.ndfl(max(0.0, cum[m[:4]])) - pnl_real.ndfl(max(0.0, prev)))
@@ -204,7 +210,7 @@ def finalize(c, shop: int, cells: dict, nocost: dict, d_to: date, prior_cells: d
     nm_month = {}
     for (nm, m), a in A.items():
         nm_month[(nm, m)] = a
-        _finish(a, _tax_at(tax, f"{m}-28"), income=False)
+        _finish(a, month_tax(m), income=False)
     bases_m = defaultdict(dict)
     for (nm, m), a in nm_month.items():
         bases_m[m][nm] = a["profit"] + a["vat"]
@@ -227,18 +233,19 @@ def finalize(c, shop: int, cells: dict, nocost: dict, d_to: date, prior_cells: d
 
 
 def _tax_at(hist: list[dict], day: str) -> dict:
-    cur = None
-    for t in hist:
-        if t["valid_from"].isoformat() <= day:
-            cur = t
-    return cur or (hist[0] if hist else {"regime": "Другая СНО", "rate": 0, "vat_rate": 0, "vat_deduct_wb": 0, "cost_vat": False})
+    return wb_vat.at(hist, day)
 
 
 def vat(a: dict, tax: dict) -> float:
     """НДС к уплате (со знаком «−»), прогноз как в документах WB: с продаж — с суммы, оплаченной покупателем; вычет — НДС вознаграждения
     WB со знаком (отрицательное вознаграждение — компенсация СПП — вычет уменьшает), услуги WB (логистика, хранение, приёмка, реклама,
     Медиа, Джем) — по ставке, закупка — если «себестоимость с НДС». Штрафы, баллы и кэшбэк вычета не дают."""
-    reg, r = tax.get("regime") or "", float(tax.get("vat_rate") or 0)
+    if tax.get("vat_mode"):
+        output, purchase, service = wb_vat.fractions(tax)
+        credit = a["vw_vat"] if service else 0
+        return (-a["paid"] * output - a["cost"] * purchase + credit
+                + (a["log"] + a["serv"] + a["ads_vat_base"]) * service)
+    r = float(tax.get("vat_rate") or 0)
     if not r:
         return 0.0
     k = r / (1 + r)
@@ -265,6 +272,9 @@ def _finish(a: dict, tax: dict, income: bool = True) -> None:
         a["income_tax"] = -rate * max(0.0, a["profit"] + a["vat"])
     elif reg == pnl_real.IP:                                                            
         a["income_tax"] = -pnl_real.ndfl(max(0.0, a["profit"] + a["vat"]))
+    elif reg in wb_vat.USN and tax.get("vat_mode"):
+        net = max(0.0, a["rev"] - a["paid"] * wb_vat.fractions(tax)[0])
+        a["income_tax"] = -rate * net if reg == "УСН доход" else -max(rate * (a["profit"] + a["vat"]), .01 * net)
     elif reg == "УСН доход":
         a["income_tax"] = -rate * max(0.0, a["rev"])
     elif reg == "УСН доходы-расходы":

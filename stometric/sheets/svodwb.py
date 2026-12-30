@@ -128,6 +128,7 @@ def _period_sums(rows, rng):
     """Same per-item SUMIFS, one conversion per value, bounded daily-row memory."""
     keys = set(SUM_METRICS.values()) | {"margin", "profit", "buyouts_sum", "ads", "orders_sum", "ad_clicks", "ad_views",
                                         "f_cart", "f_open", "f_orders", "buyouts_sum_before_spp"}
+    keys.update(("commission", "logistics", "ads_upd", "storage", "acceptance_sum", "cost"))
     sums = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
     for row in rows:
         fields = [(k, float(row[k])) for k in keys if row.get(k) is not None]
@@ -179,32 +180,45 @@ def compute(c, shop: int, yesterday: date | None = None, layout=None, nm_ids=Non
     rng = {p: period(p, y, as_of) for p in need}
     lo = min([a for a, _ in rng.values()] + [y - timedelta(days=27)])
     hi = max(b for _, b in rng.values())
-    tax = c.execute("SELECT * FROM tax_settings WHERE account_id=%s AND valid_from<=%s ORDER BY valid_from DESC LIMIT 1",
-                    (shop, as_of or y)).fetchone() or {"regime": "Другая СНО", "rate": 0}
+    from .. import vat
+    from .pnl_real import ndfl, allocate_income_tax
+    history = vat.timeline(c, shop, as_of or y)
+    tax = history[-1] if history else vat.EMPTY
+    parts = {p: vat.intervals(history, *bounds) for p, bounds in rng.items()}
+    ranges = dict(rng)
+    for p, segments in parts.items():
+        if len(segments) > 1:
+            ranges.update({(p, i): (a, b) for i, (a, b, _) in enumerate(segments)})
                                                                             
-    tax_all_shop = tax['regime'] == 'ОСНО ИП (НДФЛ)'
+    tax_all_shop = any(t["regime"] == "ОСНО ИП (НДФЛ)" for segments in parts.values() for _, _, t in segments)
     rows = nm_day.iter_cached(c, shop, lo, hi, None if tax_all_shop else nm_ids)
-                                
-    S = _period_sums(rows, rng)
-    for nm in S:
-        for p, acc in S[nm].items():
-            if tax["regime"] == "УСН доход":
-                acc["_tax"] = float(tax["rate"]) * acc["buyouts_sum"]
-            elif tax["regime"] == "УСН доходы-расходы":
-                acc["_tax"] = float(tax["rate"]) * acc["profit"] if acc["profit"] > 0 else 0
-            elif tax['regime'] == 'ОСНО':
-                acc['_tax'] = float(tax['rate']) * max(0.0, acc['profit'])
-            elif tax['regime'] not in ('ОСНО ИП (НДФЛ)', 'Другая СНО'):
-                acc['_tax'] = None
-            else:
-                acc["_tax"] = 0.0
-    if tax_all_shop:
-        from .pnl_real import ndfl, allocate_income_tax
-        for p in rng:
-            bases = {nm: values[p]['profit'] for nm, values in S.items() if p in values}
-            allocated = allocate_income_tax(-ndfl(max(0.0, sum(bases.values()))), bases)
-            for nm, amount in allocated.items():
-                S[nm][p]['_tax'] = -amount
+    S = _period_sums(rows, ranges)
+    for p, segments in parts.items():
+        for i, (_, _, t) in enumerate(segments):
+            key = p if len(segments) == 1 else (p, i)
+            period_values = {nm: values[key] for nm, values in S.items() if key in values}
+            if t['regime'] == 'ОСНО ИП (НДФЛ)':
+                bases = {nm: acc['profit'] for nm, acc in period_values.items()}
+                allocated = allocate_income_tax(-ndfl(max(0.0, sum(bases.values()))), bases)
+            for nm, acc in period_values.items():
+                if t.get("vat_mode") and t["regime"] in vat.USN:
+                    fees = sum(acc[k] for k in ("commission", "logistics", "ads_upd", "storage", "acceptance_sum"))
+                    amount = -vat.sale_tax(t, acc["buyouts_sum"], acc["profit"], acc["cost"], fees)
+                elif t["regime"] == "УСН доход":
+                    amount = float(t["rate"]) * acc["buyouts_sum"]
+                elif t["regime"] == "УСН доходы-расходы":
+                    amount = float(t["rate"]) * acc["profit"] if acc["profit"] > 0 else 0
+                elif t["regime"] == "ОСНО":
+                    amount = float(t["rate"]) * max(0.0, acc["profit"])
+                elif t["regime"] == "ОСНО ИП (НДФЛ)":
+                    amount = -allocated.get(nm, 0)
+                else:
+                    amount = 0.0 if t["regime"] == "Другая СНО" else None
+                summary = S[nm][p]
+                previous = summary.get("_tax", 0)
+                summary["_tax"] = None if amount is None or previous is None else previous + amount
+                if key != p:
+                    del S[nm][key]
                                                                                               
     from ..agg import buyout
     if buyout.needed(c, shop):                                                                        
